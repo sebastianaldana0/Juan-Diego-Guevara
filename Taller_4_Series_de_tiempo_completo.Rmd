@@ -1,0 +1,2247 @@
+---
+title: "Pronóstico del desempleo juvenil en Estados Unidos"
+subtitle: "Análisis de series de tiempo hecho con datos del Bureau of Labor Statistics (FRED) - 2010 a 2026"
+author: "Valerie Juliana Moran Rodriguez, Miguel Fabricio Arguello Cedeño, Juan Diego Guevara Claros, Karen Daniela Mina Ante"
+date: "`r d <- Sys.Date(); paste(as.integer(format(d, '%d')), 'de', c('enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre')[as.integer(format(d, '%m'))], 'de', format(d, '%Y'))`"
+lang: es
+output:
+  html_document:
+    code_folding: hide
+    toc: false
+    number_sections: false
+    mathjax: null
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center")
+
+library(readr)
+library(dplyr)
+library(zoo)
+library(knitr)
+library(DT)
+library(htmltools)
+
+meses <- c("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio",
+           "agosto", "septiembre", "octubre", "noviembre", "diciembre")
+mes_es <- function(d) paste(meses[as.integer(format(d, "%m"))], format(d, "%Y"))
+pct    <- function(x) paste0(format(round(x, 1), nsmall = 1, decimal.mark = ","), " %")
+
+aux   <- read_csv("base_final_desempleo_juvenil.csv", show_col_types = FALSE)
+y_aux <- aux$tasa_desempleo_juvenil
+
+n_obs   <- nrow(aux)
+f_ini   <- aux$fecha[1]
+f_fin   <- aux$fecha[n_obs]
+i_max   <- which.max(y_aux)
+i_min   <- which.min(y_aux)
+f_imp   <- aux$fecha[aux$imputado]
+v_imp   <- y_aux[aux$imputado]
+```
+
+```{r ayudas_modelo, echo=FALSE}
+suppressPackageStartupMessages({
+  library(tidyr); library(purrr); library(tibble); library(ggplot2)
+  library(lubridate); library(plotly); library(forecast); library(tseries); library(lmtest)
+})
+
+# ---------- Paleta (misma del documento) ----------
+azul_osc <- "#18203C"; azul_med <- "#45A6AE"; azul_cla <- "#DFEBF8"; azul_sua <- "#F2F8FD"
+acento   <- "#8E72BC"; azul_mid2 <- "#8FC6DE"
+
+tema_gg <- theme_minimal(base_size = 12) +
+  theme(text             = element_text(family = "serif"),
+        plot.background  = element_rect(fill = "white", color = NA),
+        panel.grid.minor = element_blank(),
+        panel.grid.major = element_line(color = azul_cla),
+        plot.title       = element_text(color = azul_osc, face = "bold"),
+        strip.text       = element_text(color = "white", face = "bold"),
+        strip.background = element_rect(fill = azul_med, color = NA),
+        axis.text        = element_text(color = azul_osc),
+        axis.title       = element_text(color = azul_osc),
+        legend.title     = element_blank())
+
+fmt   <- function(x, d = 2) formatC(x, format = "f", digits = d, big.mark = ".", decimal.mark = ",")
+fmt_p <- function(p) ifelse(is.na(p), "no calculable",
+                            ifelse(p < 0.001, "< 0,001", paste0("= ", fmt(p, 3))))
+fp    <- function(p) ifelse(p < 0.001, "< 0,001", fmt(p, 3))
+unir  <- function(x) {
+  if (length(x) <= 1) return(x)
+  paste0(paste(x[-length(x)], collapse = ", "), " y ", x[length(x)])
+}
+meses_es <- c("enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+              "septiembre", "octubre", "noviembre", "diciembre")
+fecha_es <- function(f) paste0(meses_es[month(f)], " de ", year(f))
+
+tab_k <- function(x, digits = 2) {
+  df <- as.data.frame(x, stringsAsFactors = FALSE, check.names = FALSE)
+  for (j in seq_along(df)) {
+    if (is.integer(df[[j]])) df[[j]] <- as.character(df[[j]])
+    else if (is.numeric(df[[j]])) df[[j]] <- fmt(df[[j]], digits)
+  }
+  rownames(df) <- NULL
+  kable(df, align = paste(rep("c", ncol(df)), collapse = ""))
+}
+
+plt <- function(p, tooltip = "all", height = NULL) {
+  ggplotly(p, tooltip = tooltip, height = height) %>%
+    layout(font = list(family = "Lusitana, Georgia, serif", color = azul_osc)) %>%
+    config(displaylogo = FALSE, responsive = TRUE,
+           modeBarButtonsToRemove = c("lasso2d", "select2d", "autoScale2d"))
+}
+
+# ---------- Tarjetas de indicadores ----------
+tarjetas <- function(valores, etiquetas) {
+  items <- paste0('<div class="kpi"><div class="kpi-v">', valores,
+                  '</div><div class="kpi-l">', etiquetas, '</div></div>', collapse = "")
+  cat('<div class="kpi-grid">', items, '</div>', sep = "")
+}
+```
+
+```{r calculos, echo=FALSE}
+
+ruta <- "base_final_desempleo_juvenil.csv"   
+
+datos <- read_csv(ruta, show_col_types = FALSE) %>%
+  mutate(fecha = as.Date(fecha)) %>%
+  rename(desempleo = tasa_desempleo_juvenil) %>%
+  mutate(anio = year(fecha), mes = month(fecha), cambio = desempleo - lag(desempleo))
+
+n     <- nrow(datos)
+f_ini <- min(datos$fecha)
+f_fin <- max(datos$fecha)
+y     <- ts(datos$desempleo, start = c(year(f_ini), month(f_ini)), frequency = 12)
+
+calendario_ok <- all(seq(f_ini, f_fin, by = "month") == datos$fecha)
+n_dup   <- sum(duplicated(datos$fecha))
+n_na    <- sum(is.na(datos$desempleo))
+f_imp   <- datos$fecha[datos$imputado]
+v_imp   <- datos$desempleo[datos$imputado]
+txt_imp <- unir(fecha_es(f_imp))
+v_ant   <- datos$desempleo[which(datos$imputado) - 1]
+v_pos   <- datos$desempleo[which(datos$imputado) + 1]
+
+fila_max  <- datos %>% filter(desempleo == max(desempleo)) %>% slice(1)
+fila_min  <- datos %>% filter(desempleo == min(desempleo)) %>% slice(1)
+prom_2019 <- mean(datos$desempleo[datos$anio == 2019])
+prom_gen  <- mean(datos$desempleo)
+v_ini     <- datos$desempleo[1]
+v_feb20   <- datos$desempleo[datos$fecha == as.Date("2020-02-01")]
+v_mar20   <- datos$desempleo[datos$fecha == as.Date("2020-03-01")]
+v_abr20   <- datos$desempleo[datos$fecha == as.Date("2020-04-01")]
+v_ult     <- datos$desempleo[n]
+cv_est    <- sd(datos$desempleo) / mean(datos$desempleo)
+
+est <- tibble(`Observaciones` = as.integer(n),
+              Media = mean(datos$desempleo), Mediana = median(datos$desempleo),
+              `Desv. estándar` = sd(datos$desempleo),
+              `Mínimo` = min(datos$desempleo), `Máximo` = max(datos$desempleo),
+              `Coef. de variación` = cv_est)
+
+anual <- datos %>%
+  group_by(`Año` = anio) %>%
+  summarise(Meses = as.integer(n()), Media = mean(desempleo), `Mínimo` = min(desempleo),
+            `Máximo` = max(desempleo), `Desv. estándar` = sd(desempleo), .groups = "drop")
+
+datos <- datos %>%
+  mutate(periodo = case_when(
+    fecha < as.Date("2015-01-01") ~ "1. Recuperación posterior a la crisis (2010-2014)",
+    fecha < as.Date("2020-03-01") ~ "2. Expansión prepandemia (2015 - feb. 2020)",
+    fecha < as.Date("2021-07-01") ~ "3. Pandemia (mar. 2020 - jun. 2021)",
+    fecha < as.Date("2024-01-01") ~ "4. Normalización (jul. 2021 - 2023)",
+    TRUE                          ~ "5. Etapa reciente (2024 - 2026)"))
+
+tab_per <- datos %>%
+  group_by(Periodo = periodo) %>%
+  summarise(Meses = as.integer(n()), Media = mean(desempleo), `Mínimo` = min(desempleo),
+            `Máximo` = max(desempleo), `Primer dato` = first(desempleo),
+            `Último dato` = last(desempleo), .groups = "drop")
+
+m2010 <- anual$Media[anual$`Año` == 2010]; m2014 <- anual$Media[anual$`Año` == 2014]
+m2023 <- anual$Media[anual$`Año` == 2023]; m2025 <- anual$Media[anual$`Año` == 2025]
+m2026 <- anual$Media[anual$`Año` == 2026]
+sd_cambio_pre  <- sd(datos$cambio[datos$fecha < as.Date("2020-03-01")], na.rm = TRUE)
+sd_cambio_post <- sd(datos$cambio[datos$fecha >= as.Date("2021-07-01")], na.rm = TRUE)
+
+adf_n  <- adf.test(y);   adf_d  <- adf.test(diff(y))
+kpss_n <- kpss.test(y);  kpss_d <- kpss.test(diff(y))
+nd_sug <- ndiffs(y)
+
+tab_est <- tibble(
+  Serie = c("Nivel", "Primera diferencia"),
+  `ADF (estadístico)`  = c(as.numeric(adf_n$statistic),  as.numeric(adf_d$statistic)),
+  `ADF (p-valor)`      = fp(c(adf_n$p.value, adf_d$p.value)),
+  `KPSS (estadístico)` = c(as.numeric(kpss_n$statistic), as.numeric(kpss_d$statistic)),
+  `KPSS (p-valor)`     = fp(c(kpss_n$p.value, kpss_d$p.value)))
+
+nivel_no_est <- (adf_n$p.value > 0.05) | (kpss_n$p.value < 0.05)
+dif_est      <- (adf_d$p.value < 0.05) & (kpss_d$p.value > 0.05)
+d_sel <- if (nivel_no_est) 1 else 0     # orden de diferenciación adoptado
+
+acf_df <- function(x, tipo, lag.max = 36) {
+  x <- as.numeric(x)
+  a <- if (tipo == "ACF") acf(x, lag.max = lag.max, plot = FALSE) else pacf(x, lag.max = lag.max, plot = FALSE)
+  tibble(rezago = as.integer(round(as.numeric(a$lag))), valor = as.numeric(a$acf)) %>%
+    filter(rezago >= 1)
+}
+y_d <- if (d_sel == 1) diff(y) else y
+et_d <- if (d_sel == 1) "de la primera diferencia" else "de la serie en niveles"
+df_acf_y <- bind_rows(acf_df(y_d, "ACF")  %>% mutate(grafico = paste("ACF", et_d)),
+                      acf_df(y_d, "PACF") %>% mutate(grafico = paste("PACF", et_d)))
+banda_y  <- 1.96 / sqrt(length(y_d))
+
+nm_mod <- function(m) paste0("ARIMA(", m$arma[1], ",", m$arma[6], ",", m$arma[2], ")")
+lb_p   <- function(m, lag = 12) {
+  Box.test(residuals(m), lag = lag, type = "Ljung-Box", fitdf = sum(m$arma[1:2]))$p.value
+}
+
+grid <- expand.grid(p = 0:3, q = 0:3)
+mods <- list()
+for (i in seq_len(nrow(grid))) {
+  m <- tryCatch(Arima(y, order = c(grid$p[i], d_sel, grid$q[i])), error = function(e) NULL)
+  if (!is.null(m)) mods[[nm_mod(m)]] <- m
+}
+auto     <- auto.arima(y, seasonal = FALSE, stepwise = FALSE, approximation = FALSE, ic = "aicc")
+nom_auto <- nm_mod(auto)
+if (!(nom_auto %in% names(mods))) mods[[nom_auto]] <- auto
+
+comparacion <- tibble(
+  Modelo        = names(mods),
+  `Parámetros`  = map_int(mods, ~ length(coef(.x))),
+  AIC           = map_dbl(mods, ~ .x$aic),
+  AICc          = map_dbl(mods, ~ .x$aicc),
+  BIC           = map_dbl(mods, ~ .x$bic),
+  `Sigma²`      = map_dbl(mods, ~ .x$sigma2),
+  lb12          = map_dbl(mods, lb_p)) %>%
+  arrange(AICc)
+
+ok_lb     <- comparacion$lb12 > 0.05
+nom_final <- if (any(ok_lb)) comparacion$Modelo[which(ok_lb)[1]] else comparacion$Modelo[1]
+top_aicc  <- comparacion$Modelo[1]
+sel_dif   <- nom_final != top_aicc
+modelo_final <- mods[[nom_final]]
+p_f <- modelo_final$arma[1]; d_f <- modelo_final$arma[6]; q_f <- modelo_final$arma[2]
+bic_min  <- comparacion$Modelo[which.min(comparacion$BIC)]
+
+tab_comp <- comparacion %>%
+  mutate(`Ljung-Box (p, rezago 12)` = fp(lb12),
+         Seleccionado = ifelse(Modelo == nom_final, "Sí", "")) %>%
+  select(-lb12)
+
+if (length(coef(modelo_final)) > 0) {
+  ct       <- coeftest(modelo_final)
+  tab_coef <- tibble(`Parámetro` = rownames(ct), `Estimación` = ct[, 1], `Error estándar` = ct[, 2],
+                     z = ct[, 3], `p-valor` = fp(ct[, 4]),
+                     Significativo = ifelse(ct[, 4] < 0.05, "Sí (5 %)", "No"))
+  n_coef_ns <- sum(ct[, 4] >= 0.05)
+} else {
+  tab_coef  <- tibble(Parámetro = "(sin coeficientes)")
+  n_coef_ns <- 0
+}
+
+
+h_ho    <- 12
+y_train <- ts(y[1:(n - h_ho)], start = start(y), frequency = 12)
+y_test  <- ts(y[(n - h_ho + 1):n], start = time(y)[n - h_ho + 1], frequency = 12)
+fit_ho  <- Arima(y_train, order = c(p_f, d_f, q_f))
+fc_ho   <- forecast(fit_ho, h = h_ho)
+fc_nv   <- naive(y_train, h = h_ho)
+
+met <- function(pred, obs) c(RMSE = sqrt(mean((obs - pred)^2)), MAE = mean(abs(obs - pred)),
+                             MAPE = 100 * mean(abs((obs - pred) / obs)))
+m_ar <- met(as.numeric(fc_ho$mean), as.numeric(y_test))
+m_nv <- met(as.numeric(fc_nv$mean), as.numeric(y_test))
+tab_val <- tibble(Modelo = c(nom_final, "Ingenuo (último valor)"),
+                  RMSE = unname(c(m_ar["RMSE"], m_nv["RMSE"])),
+                  MAE  = unname(c(m_ar["MAE"],  m_nv["MAE"])),
+                  `MAPE (%)` = unname(c(m_ar["MAPE"], m_nv["MAPE"])))
+mejora_ho <- unname(m_ar["RMSE"] < m_nv["RMSE"])
+f_test    <- datos$fecha[(n - h_ho + 1):n]
+cob_ho    <- mean(as.numeric(y_test) >= as.numeric(forecast(fit_ho, h = h_ho, level = 95)$lower) &
+                  as.numeric(y_test) <= as.numeric(forecast(fit_ho, h = h_ho, level = 95)$upper))
+
+h        <- 12
+fc       <- forecast(modelo_final, h = h, level = c(80, 95))
+fechas_fc <- seq(f_fin %m+% months(1), by = "month", length.out = h)
+tab_fc_num <- tibble(fecha = fechas_fc, pron = as.numeric(fc$mean),
+                     lo80 = as.numeric(fc$lower[, 1]), hi80 = as.numeric(fc$upper[, 1]),
+                     lo95 = as.numeric(fc$lower[, 2]), hi95 = as.numeric(fc$upper[, 2]))
+pron_ini <- tab_fc_num$pron[1];  pron_fin <- tab_fc_num$pron[h]
+lo95_fin <- tab_fc_num$lo95[h];  hi95_fin <- tab_fc_num$hi95[h]
+lo95_ini <- tab_fc_num$lo95[1];  hi95_ini <- tab_fc_num$hi95[1]
+ancho95_ini <- hi95_ini - lo95_ini; ancho95_fin <- hi95_fin - lo95_fin
+pron_min <- min(tab_fc_num$pron); pron_max <- max(tab_fc_num$pron)
+dif_ult  <- pron_fin - v_ult
+tab_fc <- tibble(Mes = format(fechas_fc, "%Y-%m"), `Pronóstico` = tab_fc_num$pron,
+                 `IC 80 % inf.` = tab_fc_num$lo80, `IC 80 % sup.` = tab_fc_num$hi80,
+                 `IC 95 % inf.` = tab_fc_num$lo95, `IC 95 % sup.` = tab_fc_num$hi95)
+
+res   <- as.numeric(residuals(modelo_final))
+fitdf <- p_f + q_f
+lb12  <- Box.test(res, lag = 12, type = "Ljung-Box", fitdf = fitdf)
+lb24  <- Box.test(res, lag = 24, type = "Ljung-Box", fitdf = fitdf)
+sw    <- shapiro.test(res)
+jb    <- jarque.bera.test(res)
+tt    <- t.test(res, mu = 0)
+arch  <- Box.test(res^2, lag = 12, type = "Ljung-Box")
+
+dec <- function(p) ifelse(p > 0.05, "No se rechaza H0", "Se rechaza H0")
+tab_diag <- tibble(
+  Prueba = c("Ljung-Box (rezago 12)", "Ljung-Box (rezago 24)", "Shapiro-Wilk", "Jarque-Bera",
+             "t de Student (media = 0)", "Ljung-Box sobre residuales² (ARCH, rezago 12)"),
+  `Hipótesis nula` = c("Residuales sin autocorrelación", "Residuales sin autocorrelación",
+                       "Residuales normales", "Residuales normales",
+                       "Media de los residuales = 0", "Varianza condicional constante"),
+  Estadístico = c(as.numeric(lb12$statistic), as.numeric(lb24$statistic), as.numeric(sw$statistic),
+                  as.numeric(jb$statistic), as.numeric(tt$statistic), as.numeric(arch$statistic)),
+  `p-valor` = fp(c(lb12$p.value, lb24$p.value, sw$p.value, jb$p.value, tt$p.value, arch$p.value)),
+  `Decisión (5 %)` = dec(c(lb12$p.value, lb24$p.value, sw$p.value, jb$p.value, tt$p.value, arch$p.value)))
+
+ok_aut  <- lb12$p.value > 0.05 & lb24$p.value > 0.05
+ok_norm <- sw$p.value > 0.05 & jb$p.value > 0.05
+ok_med  <- tt$p.value > 0.05
+ok_arch <- arch$p.value > 0.05
+z_res   <- (res - mean(res)) / sd(res)
+n_out3  <- sum(abs(z_res) > 3)
+f_out3  <- datos$fecha[abs(z_res) > 3]
+curt    <- mean((res - mean(res))^4) / mean((res - mean(res))^2)^2
+
+df_res   <- tibble(fecha = datos$fecha, res = res)
+df_acf_r <- bind_rows(acf_df(res, "ACF")   %>% mutate(grafico = "ACF de los residuales"),
+                      acf_df(res, "PACF")  %>% mutate(grafico = "PACF de los residuales"),
+                      acf_df(res^2, "ACF") %>% mutate(grafico = "ACF de los residuales al cuadrado"))
+banda_r  <- 1.96 / sqrt(length(res))
+xs       <- seq(min(res), max(res), length.out = 200)
+df_dens  <- tibble(x = xs, y = dnorm(xs, mean(res), sd(res)))
+qq       <- tibble(teorico = qnorm(ppoints(length(res))), muestral = sort(res))
+qs       <- quantile(res, c(.25, .75)); qt_ <- qnorm(c(.25, .75))
+qq_pend  <- unname(diff(qs) / diff(qt_)); qq_int <- unname(qs[1] - qq_pend * qt_[1])
+
+ac_r   <- acf(res, lag.max = 24, plot = FALSE)$acf
+ac12   <- ac_r[13]; ac24 <- ac_r[25]
+est_res <- abs(ac12) < banda_r & abs(ac24) < banda_r
+
+cf    <- coef(modelo_final)
+ar_c  <- cf[grepl("^ar", names(cf))]
+ma_c  <- cf[grepl("^ma", names(cf))]
+r_ar  <- if (length(ar_c)) 1 / polyroot(c(1, -ar_c)) else complex(0)
+r_ma  <- if (length(ma_c)) 1 / polyroot(c(1,  ma_c)) else complex(0)
+raices <- data.frame(Tipo = c(rep("AR", length(r_ar)), rep("MA", length(r_ma))),
+                     Re = c(Re(r_ar), Re(r_ma)), Im = c(Im(r_ar), Im(r_ma)))
+raices$Modulo <- sqrt(raices$Re^2 + raices$Im^2)
+max_mod <- if (nrow(raices) > 0) max(raices$Modulo) else NA_real_
+estable <- is.na(max_mod) || max_mod < 1
+th_c    <- seq(0, 2 * pi, length.out = 200)
+circ    <- tibble(x = cos(th_c), y = sin(th_c))
+
+covid    <- as.numeric(datos$fecha >= as.Date("2020-03-01") & datos$fecha <= as.Date("2020-09-01"))
+xreg_cov <- matrix(covid, ncol = 1, dimnames = list(NULL, "covid"))
+mod_cov  <- Arima(y, order = c(p_f, d_f, q_f), xreg = xreg_cov)
+fc_cov   <- forecast(mod_cov, h = h, xreg = matrix(0, nrow = h, ncol = 1, dimnames = list(NULL, "covid")))
+pron_cov <- as.numeric(fc_cov$mean)
+dif_sens <- tab_fc_num$pron - pron_cov
+b_covid  <- unname(coef(mod_cov)["covid"])
+p_covid  <- unname(coeftest(mod_cov)["covid", 4])
+lb_cov   <- lb_p(mod_cov)
+
+y_pre   <- window(y, end = c(2019, 12))
+mod_pre <- Arima(y_pre, order = c(p_f, d_f, q_f))
+
+cf_list <- list(`Serie completa` = coef(modelo_final), `Con intervención` = coef(mod_cov),
+                `Solo 2010-2019` = coef(mod_pre))
+nms <- unique(unlist(lapply(cf_list, names)))
+tab_sens <- if (length(nms) > 0) {
+  tibble(`Parámetro` = nms,
+         `Serie completa`   = unname(cf_list[[1]][nms]),
+         `Con intervención` = unname(cf_list[[2]][nms]),
+         `Solo 2010-2019`   = unname(cf_list[[3]][nms]))
+} else tibble(`Parámetro` = "(sin coeficientes)")
+
+tab_rob <- tibble(Mes = format(fechas_fc, "%Y-%m"),
+                  `Serie completa` = tab_fc_num$pron,
+                  `Con intervención COVID-19` = pron_cov,
+                  `Diferencia` = dif_sens)
+```
+
+```{css, echo=FALSE}
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin: 1.6rem 0 2rem; }
+.kpi {
+  background: var(--surface); border: 1px solid var(--line); border-left: 5px solid var(--teal);
+  border-radius: 14px; padding: 12px 16px; box-shadow: var(--shadow); transition: transform .2s ease;
+}
+.kpi:hover { transform: translateY(-2px); }
+.kpi-v { font-size: 1.7rem; color: var(--cafe); line-height: 1.15; font-weight: 700 !important; }
+.kpi-l { font-size: 1.05rem; color: var(--muted); margin-top: 4px; }
+```
+
+```{r katex, echo=FALSE, results='asis'}
+htmltools::HTML('
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+<script>
+window.addEventListener("load", function () {
+  if (typeof renderMathInElement !== "function") return;
+  renderMathInElement(document.body, {
+    delimiters: [
+      {left: "$$", right: "$$", display: true},
+      {left: "\\\\[", right: "\\\\]", display: true},
+      {left: "\\\\(", right: "\\\\)", display: false},
+      {left: "$",  right: "$",  display: false}
+    ],
+    throwOnError: false
+  });
+});
+</script>
+') |> cat()
+```
+
+```{css, echo=FALSE}
+@import url('https://fonts.googleapis.com/css2?family=Lusitana:wght@400;700&display=swap');
+
+:root {
+  --blush:     #E3D4EC;  
+  --frambuesa: #B8AAE7;  
+  --salmon:    #D9B3CB;  
+  --verde:     #8FC6DE;  
+  --menta:     #BEE0FA;  
+  --teal:      #45A6AE;  
+  --aqua:      #88BAC8;  
+  --turquesa:  #4D869B;  
+  --ambar:     #A280A6;  
+  --cafe:      #18203C; 
+  --encabezado: #8E72BC;
+
+  --soft-btn: #fdeff0;   
+  --bg: #f2f7ff;         
+  --surface: #f8fbff;    
+  --fila-par: #eef4fb;   
+  --tint: #dfebf8;     
+  --line: #cdb9d1;       
+  --muted: #a880b3;     
+  --shadow: 0 10px 28px -14px rgba(93, 48, 14, 0.35);
+
+  --peso-negrita: 700;
+  --fs: 1.5rem;
+  --fs-h1: 2.8rem;
+  --fs-h2: 2.1rem;
+  --fs-h3: 1.8rem;
+
+  --ancho-contenido-amplio: 70%;  
+  --max-contenido-amplio: 1500px;
+  --ancho-contenido: 50%;          
+  --ancho-grafica: 100%;
+}
+
+html, body, body *:not(.glyphicon):not(.fa):not(.caret):not(.katex):not(.katex *) {
+  font-family: 'Lusitana', Georgia, 'Times New Roman', serif !important;
+  font-weight: 400 !important;
+}
+/* Fórmulas (KaTeX): tamaño fijo en em, sin depender de mediciones */
+.katex { font-size: 1.15em !important; }
+.katex-display { margin: 1.1em 0 !important; overflow-x: auto; overflow-y: hidden; }
+html { scroll-behavior: smooth; }
+body {
+  color: var(--cafe);
+  font-size: var(--fs) !important;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+  background:
+    radial-gradient(800px 480px at 0% -6%, rgba(198, 233, 200, 0.55), transparent 60%),
+    radial-gradient(700px 500px at 108% 12%, rgba(235, 152, 180, 0.25), transparent 60%),
+    var(--bg);
+  background-attachment: fixed;
+}
+p, li, td, th, pre, code, blockquote, caption, figcaption,
+.btn, h3.subtitle, h4.author, h4.date {
+  font-size: var(--fs) !important;
+}
+
+.main-container {
+  width: var(--ancho-contenido-amplio) !important;
+  min-width: 640px;
+  max-width: var(--max-contenido-amplio) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding: 0 20px 100px;
+}
+body:has(#indice:not(.cerrado)) .main-container {
+  width: var(--ancho-contenido) !important;
+  max-width: 1100px !important;
+}
+#header {
+  position: relative;
+  overflow: hidden;
+  margin: 32px 0 40px;
+  padding: 52px 44px 42px;
+  border-radius: 8px 40px 8px 40px;
+  color: #fff;
+  background: linear-gradient(120deg, var(--encabezado) 0%, var(--frambuesa) 55%, var(--salmon) 100%);
+  box-shadow: 0 22px 44px -24px rgba(24, 32, 60, 0.7);   /* sombra fría (azul noche) */
+}
+#header::before {
+  content: "";
+  position: absolute; left: -70px; bottom: -90px;
+  width: 300px; height: 300px; border-radius: 50%;
+  background: radial-gradient(circle at 60% 40%, rgba(162, 128, 166, 0.55), rgba(162, 128, 166, 0) 70%);
+}
+#header::after {
+  content: "";
+  position: absolute; right: 40px; top: -50px;
+  width: 170px; height: 170px; border-radius: 50%;
+  border: 2px dashed rgba(198, 233, 200, 0.8);
+}
+#header > * { position: relative; z-index: 1; }
+
+h1.title {
+  color: #fff !important;
+  font-size: 3rem !important;
+  line-height: 1.15;
+  margin: 0 0 14px;
+  padding: 0; border: 0;
+  display: block;
+}
+h1.title::before {                     /* sobretítulo: cámbialo por el tuyo */
+  content: "Series de tiempo · Modelo ARIMA";
+  position: static;
+  display: block;
+  font-size: 1.05rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--menta);
+  margin-bottom: 12px;
+}
+
+h1.title::after { content: none !important; }
+h3.subtitle { color: rgba(255,255,255,.95) !important; font-style: italic; margin: 0 0 16px; max-width: 34rem; }
+h4.author, h4.date { color: rgba(255,255,255,.85) !important; margin: 3px 0; }
+
+h1, h2, h3, h4 { color: var(--cafe); line-height: 1.25; }
+
+body :is(h1:not(.title), h2, h3, strong, b):not(.glyphicon):not(.fa):not(.caret) {
+  font-weight: var(--peso-negrita) !important;
+}
+
+.main-container h1:not(.title) {
+  position: relative;
+  font-size: var(--fs-h1) !important;
+  text-align: left;
+  color: var(--frambuesa);
+  margin: 4rem 0 1.6rem;
+  padding: 0 0 1rem;
+  border-bottom: 2px solid var(--salmon);
+}
+.main-container h1:not(.title)::after {
+  content: "";
+  position: absolute; left: 0; bottom: -2px;
+  width: 140px; height: 4px;
+  background: var(--turquesa);
+  border-radius: 4px;
+}
+
+h2 {
+  font-size: var(--fs-h2) !important;
+  color: var(--teal);
+  background: linear-gradient(90deg, var(--menta), rgba(198, 233, 200, 0.15));
+  margin: 2.8rem 0 1.2rem;
+  padding: 12px 22px;
+  border-left: 8px solid var(--verde);
+  border-radius: 0;
+}
+
+h3 {
+  font-size: var(--fs-h3) !important;
+  color: var(--verde);
+  margin: 2rem 0 1rem;
+  padding-bottom: 5px;
+  border-bottom: 2px dotted var(--aqua);
+}
+h3::before {
+  content: "✷";
+  color: var(--ambar);
+  font-style: normal;
+  font-size: 0.75em;
+  margin-right: 10px;
+  vertical-align: middle;
+}
+
+p { margin: 0 0 1.1em; text-align: justify; hyphens: auto; }
+a { color: var(--frambuesa); text-decoration: none; border-bottom: 1px solid var(--salmon); transition: all .15s; }
+a:hover { color: var(--teal); border-bottom-color: var(--teal); }
+
+hr { border: 0; border-top: 2px dotted var(--aqua); margin: 2.4rem 0; }
+
+ul li::marker, ol li::marker { color: var(--teal); }
+li { margin-bottom: 0.35em; }
+
+blockquote {
+  border: 0;
+  border-left: 5px solid var(--ambar);
+  background: linear-gradient(90deg, var(--blush), rgba(249, 229, 231, 0.3));
+  padding: 16px 24px;
+  margin: 1.8rem 0;
+  border-radius: 0 16px 16px 0;
+  color: var(--cafe);
+}
+blockquote p { text-align: left; }
+blockquote p:last-child { margin-bottom: 0; }
+
+div.section { scroll-margin-top: 24px; }
+
+#TOC, .tocify, .tocify-wrapper { display: none !important; }
+.main-container .row > div:has(> #TOC) { display: none !important; }
+.main-container .row > [class*="col-"], .toc-content {
+  float: none !important; width: 100% !important; max-width: 100% !important;
+  padding-left: 0 !important; padding-right: 0 !important;
+}
+
+#indice {
+  position: fixed;
+  top: 16px; left: 16px;
+  width: 330px;
+  max-height: calc(100vh - 32px);
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  z-index: 1000;
+  background: var(--tint);
+  border-top: 5px solid var(--frambuesa);
+  border-radius: 6px 28px 6px 28px;
+  box-shadow: var(--shadow);
+  padding: 16px 20px 18px;
+  margin: 0;
+}
+#indice-titulo {
+  display: flex; align-items: center; justify-content: space-between;
+  width: 100%; background: none; border: 0; cursor: pointer;
+  padding: 6px 0;
+  color: var(--cafe);
+  font-size: 1.6rem;
+  text-align: left;
+}
+#indice-titulo:hover { color: var(--frambuesa); }
+#indice-titulo .flecha { color: var(--turquesa); font-size: 1.5rem; transition: transform .3s ease; }
+#indice.cerrado #indice-titulo .flecha { transform: rotate(-90deg); }
+.indice-barra { width: 56px; height: 4px; background: var(--ambar); border-radius: 4px; margin: 6px 0 16px; }
+
+#indice-lista {
+  list-style: none; margin: 0; padding: 0;
+  flex: 1 1 auto; min-height: 0; max-height: 100vh; overflow-y: auto; overflow-x: hidden;
+  scrollbar-width: thin; scrollbar-color: var(--salmon) transparent;
+  transition: max-height .4s ease, opacity .3s ease;
+}
+#indice.cerrado #indice-lista { max-height: 0; opacity: 0; }
+#indice.cerrado .indice-barra { margin-bottom: 0; }
+#indice.cerrado { width: 200px; padding-bottom: 12px; }
+
+#indice li { margin: 0; border-bottom: 1px dotted var(--salmon); }
+#indice li:last-child { border-bottom: 0; }
+#indice a {
+  display: flex; align-items: baseline; gap: 10px;
+  padding: 9px 8px;
+  line-height: 1.35;
+  color: var(--cafe);
+  border: 0;
+  border-radius: 8px;
+  transition: background .15s ease, padding .15s ease, color .15s ease;
+}
+#indice a .num { color: var(--frambuesa); letter-spacing: 0.04em; min-width: 2.4em; flex: none; }
+
+#indice li.nivel-1 > a .txt { font-weight: 700 !important; }
+#indice li.nivel-2 { margin-left: 0.9rem; }
+#indice li.nivel-2 > a .num { color: var(--teal); }
+#indice li.nivel-3 { margin-left: 1.8rem; }
+#indice li.nivel-3 > a { font-size: 0.98rem !important; }
+#indice li.nivel-3 > a .num { color: var(--turquesa); }
+#indice li a { font-size: 1.1rem !important; }
+#indice li.nivel-1 > a { font-size: 1.2rem !important; }
+#indice a:hover { background: rgba(198, 233, 200, 0.5); padding-left: 16px; }
+#indice a.activo { background: linear-gradient(90deg, var(--salmon), rgba(235, 152, 180, 0.1)); }
+#indice a.activo .num { color: var(--cafe); }
+
+table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 1.8rem 0;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  box-shadow: var(--shadow);
+}
+table thead th {
+  background: var(--teal);
+  color: #fff;
+  border-bottom: 0 !important;
+  padding: 11px 10px !important;
+  text-align: left;
+}
+table td { padding: 9px 10px !important; border-top: 1px solid var(--line) !important; }
+
+table tbody tr:nth-of-type(odd)  { background-color: var(--surface) !important; }
+table tbody tr:nth-of-type(even) { background-color: var(--fila-par) !important; }
+table tbody tr { transition: background .15s; }
+table tbody tr:hover { background-color: var(--menta) !important; }
+
+code { background: var(--blush); color: var(--frambuesa); padding: 1px 6px; border-radius: 5px; }
+pre {
+  background: var(--tint);
+  border: 1px solid var(--line);
+  border-left: 5px solid var(--teal);
+  border-radius: 12px;
+  padding: 14px 18px;
+  color: var(--cafe);
+  line-height: 1.5;
+}
+pre code { background: transparent; color: inherit; padding: 0; }
+pre:not(.r) { background: var(--surface); color: var(--muted); border-left-color: var(--ambar); }
+
+div.sourceCode, .hljs { overflow: visible !important; }
+pre { overflow: hidden !important; }
+pre, pre code { white-space: pre-wrap !important; word-break: break-word; }
+
+#header .btn-group, #header .code-folding-btn,
+.btn-group:has(> .dropdown-toggle) { display: none !important; }
+
+.main-container .row { margin-left: 0 !important; margin-right: 0 !important; }
+.btn-group.pull-right, .btn-group.float-right, .btn-group:has(> .code-folding-btn) {
+  float: none !important;
+  display: flex !important;
+  justify-content: flex-start;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 0;
+  box-sizing: border-box;
+}
+button.code-folding-btn, .code-folding-btn {
+  float: none !important;
+  display: inline-block !important;
+  position: relative;
+  white-space: nowrap;
+  margin: 6px 0 8px !important;
+}
+
+.btn-default.btn-xs, .code-folding-btn, .code-folding-btn .btn {
+  background: var(--soft-btn);
+  border: 1px solid var(--salmon);
+  color: var(--frambuesa);
+  border-radius: 999px;
+  box-shadow: none;
+  padding: 4px 20px;
+  line-height: 1.3;
+  transition: all .15s;
+}
+.btn-default.btn-xs, .btn-default.btn-xs *, .code-folding-btn, .code-folding-btn * {
+  font-size: 1.3rem !important;
+}
+.btn-default.btn-xs:hover, .code-folding-btn .btn:hover {
+  background: var(--salmon); color: var(--cafe); border-color: var(--frambuesa);
+}
+
+#global-code-toggle {
+  position: fixed !important;
+  top: 18px; right: 25px;
+  min-width: 125px; height: 42px;
+  padding: 0 20px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--soft-btn);
+  color: var(--frambuesa);
+  border: 1px solid var(--salmon);
+  border-radius: 12px;
+  font-size: 1.2rem !important;
+  letter-spacing: 0.05em;
+  box-shadow: 0 4px 12px -6px rgba(93, 48, 14, 0.4);
+  z-index: 999999;
+  cursor: pointer;
+  transition: all .2s ease;
+}
+#global-code-toggle:hover {
+  background: var(--salmon);
+  color: var(--cafe);
+  border-color: var(--frambuesa);
+  transform: translateY(-1px);
+}
+
+.leyenda, .fuente { margin-left: auto; margin-right: auto; text-align: center; max-width: 100%; }
+.leyenda p, .fuente p { text-align: center; margin: 0; }
+.graf { width: var(--ancho-grafica); max-width: 100%; }
+.tab  { width: 100%; }
+.leyenda { color: var(--teal); margin-top: 2.2rem; margin-bottom: -0.4rem; }
+.fuente  { color: var(--muted); font-style: italic; margin-top: -0.9rem; margin-bottom: 2.2rem; }
+
+.html-widget {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--verde);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 8px 6px 2px;
+  margin: 1.8rem auto !important;
+  width: var(--ancho-grafica) !important;
+  max-width: 100%;
+  transition: box-shadow .2s ease, transform .2s ease;
+}
+.plotly.html-widget:hover { box-shadow: 0 16px 34px -14px rgba(93, 48, 14, 0.4); transform: translateY(-2px); }
+.js-plotly-plot .plot-container, .js-plotly-plot .svg-container, .js-plotly-plot .main-svg { background: transparent !important; }
+.js-plotly-plot .main-svg .bg { fill: transparent !important; }
+.modebar-btn path { fill: var(--muted) !important; }
+.modebar-btn:hover path { fill: var(--frambuesa) !important; }
+
+.reactable.html-widget { width: 100% !important; min-width: 0 !important; padding: 0; overflow: hidden; }
+.reactable.html-widget:hover { transform: none; }
+
+#progreso {
+  position: fixed; top: 0; left: 0; height: 4px; width: 0; z-index: 9999;
+  background: linear-gradient(90deg, var(--turquesa), var(--frambuesa), var(--ambar));
+}
+#arriba, .scroll-to-top {
+  position: fixed !important; right: 28px; bottom: 28px; z-index: 99999;
+  display: flex; align-items: center; justify-content: center;
+  width: 48px; height: 48px; border-radius: 14px; border: 0;
+  background: var(--frambuesa); color: var(--blush);
+  font-size: 1.4rem !important; line-height: 1; cursor: pointer;
+  box-shadow: var(--shadow);
+  transition: all .25s ease;
+}
+#arriba:hover, .scroll-to-top:hover { background: var(--teal); color: #fff; transform: translateY(-3px); }
+
+::selection { background: var(--salmon); color: var(--cafe); }
+
+@media (max-width: 991px) {
+  .main-container { width: 90% !important; min-width: 0; }
+  body:has(#indice:not(.cerrado)) .main-container { width: 90% !important; }
+}
+@media (max-width: 767px) {
+  :root { --fs: 1.15rem; --fs-h1: 2rem; --fs-h2: 1.6rem; --fs-h3: 1.35rem; }
+  .html-widget { min-width: 0 !important; }
+  .btn-default.btn-xs, .btn-default.btn-xs *, .code-folding-btn, .code-folding-btn * { font-size: 1.1rem !important; }
+  #header { padding: 36px 24px 30px; }
+  #global-code-toggle { right: 15px; min-width: 100px; padding: 0 14px; font-size: 1.05rem !important; }
+  h1.title { font-size: 2.1rem !important; }
+  p { text-align: left; }
+  #indice { width: calc(100vw - 32px); }
+}
+
+@media (max-width: 1499px) {
+  #indice { width: 300px; box-shadow: 0 12px 34px -10px rgba(93, 48, 14, 0.55); }
+}
+
+.resumen {
+  background: linear-gradient(90deg, var(--blush), rgba(223, 235, 248, 0.55));
+  border-left: 6px solid var(--turquesa);
+  border-radius: 0 16px 16px 0;
+  box-shadow: var(--shadow);
+  padding: 22px 30px 18px;
+  margin: 1.8rem 0 2rem;
+}
+.resumen p { font-size: 1.35rem !important; margin-bottom: 1em; }
+.resumen strong { color: var(--turquesa); }
+.palabras { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 6px; }
+.palabras .etq { color: var(--muted); font-size: 1.1rem; margin-right: 4px; }
+.palabras .pill {
+  background: var(--menta); color: var(--cafe);
+  border: 1px solid var(--aqua); border-radius: 999px;
+  padding: 2px 14px; font-size: 1.05rem;
+}
+
+.etapas { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin: 1.6rem 0 2.2rem; }
+.etapa {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-top: 4px solid var(--turquesa);
+  border-radius: 14px;
+  padding: 16px 18px 18px;
+  box-shadow: var(--shadow);
+  transition: transform .2s ease, box-shadow .2s ease;
+}
+.etapa:hover { transform: translateY(-2px); }
+.etapa .n {
+  display: flex; align-items: center; justify-content: center;
+  width: 30px; height: 30px; border-radius: 50%;
+  background: var(--teal); color: #fff; font-size: 1rem; margin-bottom: 10px;
+}
+.etapa .t { display: block; color: var(--cafe); font-size: 1.3rem; line-height: 1.2; margin-bottom: 6px; }
+.etapa p { font-size: 1.05rem !important; line-height: 1.5; text-align: left; color: var(--muted); margin: 0; }
+@media (max-width: 1100px) { .etapas { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 600px)  { .etapas { grid-template-columns: 1fr; } }
+
+details.base-desplegable {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  padding: 14px 20px 18px;
+  margin: 1.8rem 0;
+}
+details.base-desplegable > summary { cursor: pointer; color: var(--teal); font-size: 1.4rem; padding: 4px 0; }
+details.base-desplegable[open] > summary { margin-bottom: 12px; }
+details.base-desplegable .html-widget {
+  background: transparent; border: 0; box-shadow: none; padding: 0;
+  margin: 0 !important; transform: none;
+}
+.dataTables_wrapper { color: var(--cafe); }
+.dataTables_wrapper .dt-buttons { margin-bottom: 12px; }
+.dataTables_wrapper .dt-button {
+  background: var(--teal) !important; background-image: none !important;
+  color: #fff !important; border: 0 !important; border-radius: 999px !important;
+  padding: 5px 18px !important; margin-right: 8px; box-shadow: none !important;
+  font-size: 1.1rem !important;
+}
+.dataTables_wrapper .dt-button:hover { background: var(--turquesa) !important; }
+.dataTables_wrapper .dataTables_filter,
+.dataTables_wrapper .dataTables_info,
+.dataTables_wrapper .dataTables_paginate { font-size: 1.1rem !important; color: var(--muted); padding-top: 12px; }
+.dataTables_wrapper .dataTables_filter { padding-top: 0; margin-bottom: 12px; }
+.dataTables_wrapper .dataTables_filter input {
+  border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; background: var(--surface);
+}
+.dataTables_wrapper .dataTables_paginate .paginate_button {
+  border: 0 !important; border-radius: 8px !important; color: var(--cafe) !important;
+}
+.dataTables_wrapper .dataTables_paginate .paginate_button.current,
+.dataTables_wrapper .dataTables_paginate .paginate_button:hover {
+  background: var(--teal) !important; color: #fff !important;
+}
+table.dataTable { margin: 0 !important; box-shadow: none; border-radius: 10px; }
+table.dataTable thead th { color: #fff; text-align: center; }
+table.dataTable td, table.dataTable th { font-size: 1.15rem !important; text-align: center; }
+
+```
+
+# Resumen
+
+::: {.resumen}
+Este trabajo modela la **tasa de desempleo de los jóvenes de 16 a 24 años en Estados Unidos** con una serie mensual de **202 observaciones** (enero de 2010 a octubre de 2026) publicada por el Bureau of Labor Statistics (BLS) y distribuida por FRED. La serie recoge la fase final de recuperación de la crisis financiera, la expansión previa a la pandemia, el choque del COVID-19 (con un máximo de **27,5&nbsp;%** en abril de 2020) y la normalización posterior.
+
+Tras interpolar el único dato faltante (octubre de 2025, mes en que la encuesta de hogares no pudo recolectarse por el cierre del gobierno federal), se evaluó la estacionariedad con las pruebas ADF y KPSS y se compararon modelos ARIMA por AIC, AICc y BIC. El modelo seleccionado fue **ARIMA(1,1,2)**, que no presenta autocorrelación residual (Ljung-Box, p = 0,952), con residuales que se apartan de la normalidad (esperable por los saltos mensuales de una serie ruidosa). En la validación de los últimos 12 meses, el ARIMA superó al pronóstico ingenuo (RMSE de 0,85 frente a 1,27 puntos porcentuales).
+
+El pronóstico a **12 meses** (noviembre de 2026 a octubre de 2027) ubica la tasa entre 9,2&nbsp;% y 9,3&nbsp;%, con 9,3&nbsp;% en el último mes (intervalo de confianza al 95&nbsp;%: 3,5&nbsp;% a 15,2&nbsp;%), frente a un último dato observado de 9,3&nbsp;%. Una prueba de sensibilidad con una variable de intervención para el choque de 2020 no altera de forma apreciable esa trayectoria.
+
+<div class="palabras"><strong class="etq">Palabras clave:</strong> <span class="pill">Series de tiempo</span> <span class="pill">ARIMA</span> <span class="pill">Box-Jenkins</span> <span class="pill">Desempleo juvenil</span> <span class="pill">Pronóstico</span> <span class="pill">FRED</span></div>
+:::
+
+# Introducción
+
+Comprender el mercado laboral de los jóvenes es clave para entender qué tan bien se está integrando una economía a las nuevas generaciones. Las personas de 16 a 24 años suelen tener menos experiencia y menos antigüedad en sus empleos, y se concentran en sectores como el comercio, la hostelería y los servicios, que reaccionan con rapidez al ciclo económico. Por eso, con frecuencia son las primeras en perder el trabajo cuando la economía se enfría y las últimas en recuperarlo cuando mejora, y su tasa de desempleo es más alta y más volátil que la tasa general.
+
+En Estados Unidos, la principal fuente para medir esta dinámica es la **Encuesta de Población Actual** (*Current Population Survey*, CPS), una encuesta mensual de hogares cuyos resultados publica el **Bureau of Labor Statistics** (BLS) y de la que se deriva la tasa de desempleo oficial del país, tanto en total como por grupos de edad (BLS, 2026). Estos datos se distribuyen a través de **FRED**, la plataforma de series económicas del Banco de la Reserva Federal de St. Louis.
+
+La serie analizada es la **tasa de desempleo de la población de 16 a 24 años**, mensual y ajustada estacionalmente, entre **`r mes_es(f_ini)` y `r mes_es(f_fin)`** (202 observaciones). En ese periodo la tasa partió de 18,8 % en enero 2010, en los años posteriores a la crisis financiera de 2008-2009, bajó de forma sostenida hasta un promedio de 8,4 % en 2019, y se disparó a 27,5 % en abril 2020, cuando las restricciones sanitarias de la pandemia golpearon a sectores con muchos trabajadores jóvenes, tales como el comercio, los restaurantes y el turismo. Posteriormente descendió hasta un mínimo de 6,6 % en abril 2023. Desde entonces ha vuelto a subir hacia el 10 %: el último dato, de octubre de 2026, es de 9,3 %, más del doble de la tasa de desempleo general del país en ese mes (4,1 %, serie UNRATE de FRED).
+
+Esta historia, con regímenes muy distintos (recuperación lenta, expansión, choque abrupto, normalización y un deterioro reciente), la convierte en un buen caso de estudio para la modelación de series de tiempo. La serie tiene además un único mes sin dato, octubre de 2025, porque la encuesta de hogares no pudo recolectarse durante el cierre del gobierno federal; ese mes se estimó por interpolación, como se explica en la sección de construcción de la base.
+
+Con base en lo anterior, el presente trabajo se centra en el modelado y el pronóstico de esta serie, y plantea la siguiente pregunta de investigación:
+
+**¿Cómo evolucionará la tasa de desempleo de los jóvenes de 16 a 24 años en Estados Unidos durante los próximos 12 meses (noviembre de 2026 a octubre de 2027), a partir de su comportamiento mensual entre enero de 2010 y octubre de 2026?**
+
+Para responderla se propone un enfoque de series de tiempo univariado: ajustar e interpretar un modelo **ARIMA** siguiendo la metodología de Box y Jenkins (1970), que consiste en identificar, estimar y diagnosticar el modelo antes de usarlo para pronosticar. El **objetivo de modelación** es encontrar el modelo más parsimonioso cuyos residuales se comporten como ruido blanco, evaluar su desempeño con una validación fuera de muestra de 12 meses y pronosticar las siguientes **12 observaciones**, con sus intervalos de confianza. Para ello se plantean los siguientes **objetivos específicos**:
+
+1. Construir la base de análisis a partir de FRED, documentando la fuente, la unidad de análisis, el periodo y el tratamiento de los datos faltantes.
+2. Describir la serie y narrar su evolución histórica entre 2010 y 2026.
+3. Evaluar la estacionariedad de la serie con las pruebas ADF y KPSS y definir el orden de diferenciación.
+4. Identificar, estimar y comparar modelos ARIMA candidatos con los criterios AIC, AICc y BIC, y seleccionar el más parsimonioso con residuales sin autocorrelación.
+5. Validar el modelo fuera de muestra frente a un pronóstico ingenuo y verificar los supuestos mediante pruebas sobre los residuales (autocorrelación, normalidad, media cero y heterocedasticidad).
+6. Evaluar la sensibilidad del resultado al choque de 2020.
+7. Pronosticar 12 observaciones con intervalos de confianza del 80 % y 95 %, responder la pregunta de investigación y discutir limitaciones y recomendaciones.
+
+## Justificación y problema a modelar
+
+Conocer la trayectoria probable del desempleo juvenil es útil para quienes diseñan políticas de empleo y formación, para las empresas que planean su contratación y para el análisis macroeconómico. El problema es de **pronóstico univariado**: se busca extrapolar la dinámica de una sola serie, sin variables explicativas, y cuantificar la incertidumbre del resultado con intervalos de confianza.
+
+Los modelos ARIMA (Box et al., 2015) son una herramienta estándar para este problema porque representan la dependencia de la serie con su propio pasado mediante pocos parámetros, y permiten verificar de manera formal si el modelo captura toda la estructura temporal mediante pruebas sobre los residuales. Tres características de la serie condicionan la modelación:
+
+- Es **muy persistente**: el valor de un mes se parece mucho al del anterior, lo que sugiere una raíz unitaria y la necesidad de diferenciar.
+- Contiene un **choque atípico** (marzo a septiembre de 2020) que, si se ignora, puede distorsionar la estimación y los diagnósticos; por eso se evalúa la sensibilidad del resultado a ese periodo.
+- Está **ajustada estacionalmente** por el BLS, de modo que no se espera un componente estacional, algo que se verifica en los residuales.
+
+El pronóstico resultante es descriptivo: extiende la dinámica reciente de la serie, pero no anticipa recesiones ni cambios de política.
+
+## Hipótesis y organización del trabajo
+
+- **H1.** La serie en niveles **no es estacionaria** y se vuelve estacionaria tras una diferenciación (*d* = 1).
+- **H2.** Un modelo ARIMA **parsimonioso** (pocos parámetros) captura la dinámica de la serie y deja residuales sin autocorrelación.
+- **H3.** El ARIMA **supera al pronóstico ingenuo** (el último valor se mantiene constante) en la validación de los últimos 12 meses.
+- **H4.** El pronóstico puntual se **mantiene cerca del último dato observado** (diferencia menor a 1 punto porcentual en todo el horizonte), mientras que los **intervalos de confianza se ensanchan** con el horizonte.
+
+Finalmente el contenido del trabajo inicia con la fuente y construcción de la base, donde se documenta de dónde provienen los datos, el cómo se depuraron y el código de limpieza; la metodología describe la variable de estudio y el modelo ARIMA; los resultados descriptivos caracterizan la evolución histórica de la serie; los resultados del modelo presentan la selección del ARIMA y su pronóstico; el diagnóstico verifica los supuestos sobre los residuales; y las conclusiones responden la pregunta de investigación y señalan las limitaciones del análisis.
+
+# Fuente y construcción de la base
+
+## Fuente de los datos
+
+La serie utilizada corresponde a la **tasa de desempleo de la población de 16 a 24 años** de Estados Unidos (*Unemployment Rate - 16-24 Yrs.*), identificada con el código `LNS14024887`. Los datos provienen de la Encuesta de Población Actual (*Current Population Survey*), una encuesta mensual de hogares cuyos resultados publica el **Bureau of Labor Statistics** (BLS) en su informe *Employment Situation*. La información se consulta en **FRED**, la base de datos económicos del Banco de la Reserva Federal de San Luis, que permite visualizar y descargar estas series (U.S. Bureau of Labor Statistics, 2026). 
+
+***Enlace:*** https://fred.stlouisfed.org/series/LNS14024887.
+
+La **unidad de análisis** es el mes: cada fila de la base representa un mes y contiene el porcentaje de jóvenes de 16 a 24 años que, queriendo trabajar, no tenían empleo. La tasa se expresa como porcentaje de la fuerza laboral de ese grupo y, según FRED, es una serie **ajustada estacionalmente** (U.S. Bureau of Labor Statistics, 2026). Por esta razón, el modelo ARIMA que se ajusta más adelante no requiere un componente estacional.
+
+La fuente contiene observaciones mensuales desde enero de 1948 hasta octubre de 2026, con última actualización el 6 de noviembre de 2026. Los valores ajustados estacionalmente pueden ser revisados por el BLS cuando actualiza sus factores estacionales, es decir, los valores publicados pueden cambiar con el tiempo. Por eso los datos se descargaron en formato CSV el **[22 de noviembre de 2026]**, y todos los valores de este informe corresponden a esa descarga. Si la serie se descargara en otra fecha, algunos valores podrían ser distintos.
+
+<div class="leyenda"><p>Tabla 1. Ficha técnica de la base de datos</p></div>
+
+```{r ficha, echo=FALSE}
+ficha <- data.frame(
+  Elemento = c("Serie", "Fuente", "Unidad de análisis", "Variable", "Frecuencia",
+               "Periodo", "Observaciones", "Dato imputado", "Ajuste estacional",
+               "Formato de descarga"),
+  Descripción = c("LNS14024887 (FRED / BLS)",
+                  "Current Population Survey (encuesta mensual de hogares), BLS",
+                  "Mes (agregado nacional de la población de 16 a 24 años)",
+                  "Tasa de desempleo (% de la fuerza laboral de ese grupo de edad)",
+                  "Mensual",
+                  paste(mes_es(f_ini), "a", mes_es(f_fin)),
+                  as.character(n_obs),
+                  paste0(sum(aux$imputado), " (", mes_es(f_imp), ")"),
+                  "Sí (serie ajustada estacionalmente por el BLS)",
+                  "CSV, columnas observation_date y LNS14024887"),
+  stringsAsFactors = FALSE
+)
+kable(ficha, align = "cc")
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+## Variables y periodo de tiempo seleccionados
+
+El periodo de análisis comprende de enero de 2010 a octubre de 2026 (202 observaciones mensuales) y se definió antes de ajustar cualquier modelo ARIMA, con tres criterios. Primero, partir de 2010 permite trabajar con un periodo posterior a la crisis financiera de 2008-2009. Segundo, 202 observaciones superan con holgura las 50 que se recomiendan habitualmente para un modelo de la metodología de Box y Jenkins. Tercero, el periodo incluye regímenes muy distintos del mercado laboral: la recuperación de la década de 2010, el choque de la pandemia en 2020 y la normalización posterior, lo que pone a prueba la capacidad del modelo. El punto final corresponde al último dato disponible en FRED.
+
+Se eligió comenzar en 2010 para dejar atrás los peores meses de la crisis financiera de 2008-2009 y trabajar con un periodo de más de 16 años, suficiente para estimar un ARIMA con solidez y para incluir tanto la recuperación de la década de 2010 como el choque de la pandemia.
+
+<div class="leyenda"><p>Tabla 2. Variables de la base final</p></div>
+
+```{r variables, echo=FALSE}
+variables <- data.frame(
+  Variable = c("fecha", "tasa_desempleo_juvenil", "imputado"),
+  Descripción = c("Primer día del mes al que corresponde la observación (AAAA-MM-DD).",
+                  "Tasa de desempleo de 16 a 24 años, en porcentaje y ajustada estacionalmente. Es la variable a modelar.",
+                  "Indicadora: TRUE si el valor fue estimado por nosotros, FALSE si es el dato publicado por el BLS."),
+  Tipo = c("Fecha", "Numérica (%)", "Lógica"),
+  Origen = c("Columna observation_date de FRED", "Columna LNS14024887 de FRED", "Construida en la limpieza"),
+  stringsAsFactors = FALSE
+)
+kable(variables)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+## Limpieza e integración de los datos
+
+El archivo original se importa sin modificarlo y se conserva intacto en el objeto `raw`. Antes de transformarlo, se revisó completo, porque cualquier problema en los datos debe conocerse antes de modelar. La depuración siguió cuatro pasos:
+
+1. **Lectura:** Se importó el CSV tratando como faltantes las celdas vacías, los puntos y los `NA`.
+2. **Nombres y tipos:** Se renombraron las columnas (`observation_date` y `LNS14024887` son poco descriptivas) como `fecha` y `tasa_desempleo_juvenil`, y se convirtió la fecha, que viene como texto, al formato `Date`.
+3. **Calendario completo:** Se verificó que no faltara ningún mes ni hubiera fechas repetidas: el calendario mensual está completo entre enero de 2010 y octubre de 2026 y no hay fechas repetidas. Esto es indispensable porque la función `ts()` no lee las fechas: solo asume que hay un dato por mes y en orden.
+4. **Datos faltantes:** Se encontró **un único valor faltante: octubre de 2025**. Se imputó por interpolación lineal y se marcó en la columna `imputado`.
+
+Finalmente se guardó la base final ya depurada como `base_final_desempleo_juvenil.csv`, el archivo tiene 202 filas y 3 columnas. Las fechas están en orden cronológico, no hay fechas repetidas y no falta ningún mes entre enero de 2010 y octubre de 2026. Además, los nombres originales de las columnas (`observation_date` y `LNS14024887`) son poco descriptivos y la fecha viene como texto en el CSV, por lo que se renombraron y se convirtieron al formato correspondiente.
+
+<div class="leyenda"><p>Tabla 3. Revisión del archivo original y acción tomada</p></div>
+
+```{r revision, echo=FALSE}
+revision <- data.frame(
+  Revisión = c("Número de observaciones",
+               "Meses faltantes en el calendario",
+               "Fechas duplicadas y orden",
+               "Valores faltantes (NA)",
+               "Nombres de las columnas",
+               "Tipo de la fecha"),
+  Resultado = c("202 filas, de enero de 2010 a octubre de 2026",
+                "Ninguno: hay un registro por cada mes del periodo",
+                "Sin duplicados, en orden cronológico",
+                "1 valor faltante: octubre de 2025",
+                "observation_date y LNS14024887, poco descriptivos",
+                "Texto en el CSV (AAAA-MM-DD)"),
+  Acción = c("Ninguna",
+             "Ninguna",
+             "Ninguna",
+             "Interpolación lineal y marca en la columna imputado",
+             "Renombrar a fecha y tasa_desempleo_juvenil",
+             "Convertir a formato Date"),
+  stringsAsFactors = FALSE
+)
+kable(revision)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+### Tratamiento del dato faltante de octubre de 2025
+
+El BLS no pudo recolectar la encuesta de hogares de **octubre de 2025** debido a la suspensión de actividades del gobierno federal (un cierre de 43 días), y aclaró que esos datos no se pueden obtener de manera retroactiva. Por eso FRED publica ese mes sin valor, lo que afecta a todas las series que se derivan de esa encuesta, incluida la que se utilizó para este estudio.
+
+Como se trata de **un único mes aislado** entre dos observaciones disponibles, se estimó mediante una **interpolación lineal** entre septiembre de 2025 (10,4 %) y noviembre de 2025 (10,6 %), con lo que el valor imputado fue de **10,5 %**. Se eligió este procedimiento por tres razones:
+
+- Eliminar el mes rompería la regularidad de la serie, y `ts()` y las funciones de autocorrelación suponen un dato por mes.
+- Aunque `Arima()` admite valores faltantes, interpolar permite calcular la ACF, la PACF y las pruebas de raíz unitaria sobre exactamente la misma serie con la que se estima el modelo.
+- Con un solo mes de 202, y con meses vecinos muy parecidos, la distorsión que introduce es mínima.
+
+Para que el dato sea identificable, se creó una columna indicadora (`imputado`) que marca ese mes; esto permite, si se requiere, repetir el análisis sin él como prueba de sensibilidad.
+
+<div class="leyenda"><p>Tabla 4. Meses alrededor del dato imputado</p></div>
+
+```{r imputado, echo=FALSE}
+aux %>%
+  filter(fecha >= as.Date("2025-09-01"), fecha <= as.Date("2025-11-01")) %>%
+  transmute(Mes = mes_es(fecha),
+            `Tasa de desempleo juvenil (%)` = format(tasa_desempleo_juvenil, nsmall = 1, decimal.mark = ","),
+            `Dato imputado` = ifelse(imputado, "Sí", "No")) %>%
+  kable()
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+### Código de limpieza de los datos
+
+El siguiente bloque es el código con el que se depuró el archivo descargado de FRED. **No se ejecuta al generar este documento** (`eval = FALSE`): se muestra para documentar el proceso. Su resultado ya fue generado y es el archivo `base_final_desempleo_juvenil.csv`, con el que se trabaja de aquí en adelante.
+
+```{r limpieza, eval=FALSE}
+library(readr)
+library(dplyr)
+library(zoo)
+
+# Se lee el archivo original descargado de FRED sin modificaciones.
+# Se tratan como faltantes las celdas vacías, "." y "NA".
+raw <- read_csv("LNS14024887.csv", na = c("", ".", "NA"))
+
+# Se renombran columnas y asegurar el tipo de la fecha
+base <- raw %>%
+  rename(fecha = observation_date,
+         tasa_original = LNS14024887) %>%
+  mutate(fecha = as.Date(fecha))
+
+# Revisiones de calidad
+nrow(base)                                   # 202 observaciones
+anyDuplicated(base$fecha)                    # 0 -> no hay fechas duplicadas
+!is.unsorted(base$fecha)                     # TRUE -> orden cronológico
+calendario <- seq(min(base$fecha), max(base$fecha), by = "month")
+length(calendario) == nrow(base)             # TRUE -> no faltan meses
+sum(is.na(base$tasa_original))               # 1 valor faltante
+base %>% filter(is.na(tasa_original))        # octubre de 2025
+
+# Marcar el dato faltante e imputarlo por interpolación lineal
+base <- base %>%
+  mutate(imputado = is.na(tasa_original),
+         tasa_desempleo_juvenil = na.approx(tasa_original, na.rm = FALSE))
+
+# Verificar el resultado: sin NA y con el mes imputado a la vista
+sum(is.na(base$tasa_desempleo_juvenil))      # 0
+base %>% filter(fecha >= "2025-09-01", fecha <= "2025-11-01")
+
+# Guardar la base final, con la que se trabaja en el análisis
+base_final <- base %>%
+  select(fecha, tasa_desempleo_juvenil, imputado)
+write_csv(base_final, "base_final_desempleo_juvenil.csv")
+```
+
+### Carga de la base depurada y creación de la serie de tiempo
+
+A partir de aquí se trabaja con la base ya depurada. Con ella se construye el objeto `ts` (serie de tiempo mensual, con frecuencia 12 y inicio en enero de 2010), que es el insumo del modelo ARIMA. Las verificaciones confirman que la serie inicia en 01/2010, termina en 10/2026, es mensual (frecuencia 12), tiene 202 observaciones y no presenta datos faltantes.
+```{r carga}
+# Base final depurada
+base <- read_csv("base_final_desempleo_juvenil.csv", show_col_types = FALSE)
+```
+
+<div class="leyenda"><p>Tabla 5. Primeras y últimas observaciones de la base final.</p></div>
+
+```{r tabla_carga}
+kable(bind_rows(head(base, 3), tail(base, 3)))
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+```{r serie}
+# Serie de tiempo mensual
+serie <- ts(base$tasa_desempleo_juvenil, start = c(2010, 1), frequency = 12)
+
+# Verificaciones
+start(serie); end(serie); frequency(serie)
+length(serie)
+anyNA(serie)
+```
+
+Las verificaciones confirman que la serie inicia en enero de 2010, termina en octubre de 2026, es mensual, tiene 202 observaciones y no presenta datos faltantes.
+
+## Base de datos
+
+Después de la depuración, la base queda con **202 observaciones y 3 columnas**: `fecha`, `tasa_desempleo_juvenil` e `imputado`. Se guardó en el archivo `base_final_desempleo_juvenil.csv`, con el que se trabaja en todo el análisis posterior.
+
+La Tabla 5 permite consultar la base completa, buscar valores y descargarla en CSV o Excel con los botones de la parte superior.
+
+<div class="leyenda"><p>Tabla 6. Base de datos utilizada en el estudio.</p></div>
+
+```{r tabla_base, class.source = "fold-show"}
+base_tabla <- base %>%
+  transmute(Fecha = format(fecha, "%Y-%m"),
+            `Tasa de desempleo juvenil (%)` = tasa_desempleo_juvenil,
+            `Dato imputado` = ifelse(imputado, "Sí", "No"))
+
+render_coma <- JS("function(data, type, row) {
+  return (type === 'display' || type === 'filter') ? Number(data).toFixed(1).replace('.', ',') : data;
+}")
+
+tabla_dt <- datatable(
+  base_tabla,
+  rownames   = FALSE,
+  extensions = "Buttons",
+  options = list(
+    dom        = "Bfrtip",
+    pageLength = 10,
+    buttons = list(
+      list(extend = "copy",  text = "Copiar", exportOptions = list(orthogonal = "export")),
+      list(extend = "csv",   text = "CSV",    filename = "base_final_desempleo_juvenil",
+           exportOptions = list(orthogonal = "export")),
+      list(extend = "excel", text = "Excel",  filename = "base_final_desempleo_juvenil",
+           exportOptions = list(orthogonal = "export"))
+    ),
+    columnDefs = list(list(targets = 1, render = render_coma)),
+    language = list(
+      search = "Buscar:", info = "Mostrando _START_ a _END_ de _TOTAL_",
+      infoEmpty = "Sin registros", infoFiltered = "(filtrado de _MAX_)",
+      zeroRecords = "Sin resultados", emptyTable = "Sin datos",
+      paginate = list(first = "Primero", previous = "Anterior", `next` = "Siguiente", last = "Último")
+    )
+  )
+)
+
+tags$details(class = "base-desplegable", open = NA,
+  tags$summary(paste0("Ver la base final utilizada (", nrow(base_tabla), " filas)")),
+  tabla_dt)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+# Metodología
+
+El estudio sigue la metodología de Box y Jenkins (1970) para modelos ARIMA: identificación, estimación, diagnóstico y pronóstico. El proceso se organizó en seis etapas, que se detallan en las secciones siguientes.
+
+<div class="etapas">
+<div class="etapa"><strong class="n">1</strong><strong class="t">Datos</strong><p>FRED: 202 meses de la tasa de desempleo 16-24</p></div>
+<div class="etapa"><strong class="n">2</strong><strong class="t">Depuración</strong><p>Calendario completo e interpolación de un mes</p></div>
+<div class="etapa"><strong class="n">3</strong><strong class="t">Estacionariedad</strong><p>Pruebas ADF y KPSS; diferenciación</p></div>
+<div class="etapa"><strong class="n">4</strong><strong class="t">Modelos</strong><p>ARIMA(p,d,q) candidatos; AIC, AICc y BIC</p></div>
+<div class="etapa"><strong class="n">5</strong><strong class="t">Validación</strong><p>Últimos 12 meses frente a un pronóstico ingenuo</p></div>
+<div class="etapa"><strong class="n">6</strong><strong class="t">Diagnóstico y pronóstico</strong><p>Residuales y pronóstico a 12 meses</p></div>
+</div>
+
+## Variable de estudio y justificación de su selección
+
+La variable de modelación es la **tasa de desempleo de la población de 16 a 24 años** (`tasa_desempleo_juvenil`), expresada en porcentaje de la fuerza laboral de ese grupo y ajustada estacionalmente. Se modela en su escala original, sin transformaciones, porque al ser un porcentaje su interpretación es directa: un cambio de un punto en la serie equivale a un punto porcentual de desempleo. Si el diagnóstico de los residuales mostrara una varianza claramente inestable, se evaluaría una transformación, pero no es el punto de partida.
+
+Las variables de la base final son las siguientes:
+
+- **Tasa de desempleo juvenil** (`tasa_desempleo_juvenil`): variable cuantitativa continua, medida en porcentaje, y es la única serie que se modela. Se selecciona por tres razones. Primero, los jóvenes son un grupo especialmente expuesto a los ciclos económicos: en octubre de 2026 su tasa fue de 9,3 %, más del doble de la tasa general del país (4,1 %, serie UNRATE de FRED), y en el pico de la pandemia, en abril de 2020, llegó a 27,5 % frente a 14,8 % de la tasa general. Segundo, esa mayor variabilidad hace que la serie tenga una historia rica que modelar, con una recuperación sostenida durante la década de 2010, un choque fuerte en 2020 y una normalización posterior, lo que exige un buen diagnóstico del modelo. Tercero, las tasas de desempleo suelen presentar una alta persistencia de un mes a otro, una característica que los modelos ARIMA están diseñados para capturar.
+- **Fecha** (`fecha`): variable de tipo fecha, correspondiente al primer día de cada mes. No se modela, pero es la que ordena la serie en el tiempo y sustenta la construcción del objeto `ts`. Se verificó que no faltan meses ni hay fechas repetidas, lo cual es indispensable porque `ts()` asume un dato por mes y en orden. Las 202 observaciones consecutivas superan con holgura las 50 que habitualmente se recomiendan para aplicar la metodología de Box y Jenkins.
+- **Dato imputado** (`imputado`): variable lógica de control, que marca con `TRUE` el único valor estimado (octubre de 2025) y con `FALSE` los publicados por el BLS. No entra en el modelo, pero documenta el tratamiento de los datos y permite, si es necesario, comparar los resultados con y sin ese mes como prueba de sensibilidad.
+
+Como la serie ya viene **ajustada estacionalmente** por el BLS, no se incluye un componente estacional y el modelo a estimar es un ARIMA no estacional. Aun así, se revisarán la ACF y la PACF en los rezagos 12 y 24 para confirmar que no quedó estacionalidad residual.
+
+## Enfoque: modelo univariado y no estacional
+
+El modelo es **univariado**: el pronóstico se basa únicamente en el comportamiento pasado de la propia serie, sin variables explicativas. Esta decisión es coherente con el objetivo del taller y con la naturaleza del ARIMA, y además mantiene el modelo sencillo de interpretar. Su limitación es que no incorpora de forma explícita factores como el crecimiento económico, las tasas de interés o los cambios en la política laboral, que influyen en el desempleo juvenil; esto se discute en las conclusiones.
+
+La selección de esta variable responde a su relevancia para entender la situación laboral de los jóvenes, a su dinámica y a la calidad de su fuente, y permite responder la pregunta de investigación con una serie oficial, documentada y de acceso público.
+
+## El modelo ARIMA
+
+### Definición
+
+Un modelo **ARIMA(p, d, q)** (*AutoRegressive Integrated Moving Average*) describe una serie de tiempo a partir de su propio pasado y de los errores pasados. Sus tres componentes son:
+
+- **AR(p), autorregresivo:** el valor actual depende de los $p$ valores anteriores de la serie.
+  $$y_t = c + \phi_1 y_{t-1} + \phi_2 y_{t-2} + \dots + \phi_p y_{t-p} + \varepsilon_t$$
+- **I(d), integrado:** es el número de veces $d$ que se diferencia la serie para volverla estacionaria.
+- **MA(q), de media móvil:** el valor actual depende de los $q$ errores anteriores.
+  $$y_t = \mu + \varepsilon_t + \theta_1 \varepsilon_{t-1} + \dots + \theta_q \varepsilon_{t-q}$$
+
+Con el operador de rezago $B$ (donde $B\,y_t = y_{t-1}$), el modelo completo se escribe como:
+
+$$\phi(B)\,(1-B)^d\, y_t = c + \theta(B)\,\varepsilon_t$$
+
+donde $\phi(B) = 1 - \phi_1 B - \dots - \phi_p B^p$ y $\theta(B) = 1 + \theta_1 B + \dots + \theta_q B^q$. Los errores $\varepsilon_t$ deben ser **ruido blanco**: media cero, varianza constante $\sigma^2$ y sin autocorrelación.
+
+### Estacionariedad y diferenciación
+
+Un ARIMA se apoya en que la serie, tras diferenciarla $d$ veces, sea **estacionaria** (media y varianza constantes en el tiempo y autocorrelación que solo depende del rezago). Se evaluará con dos pruebas que se complementan:
+
+- **Prueba de Dickey-Fuller aumentada (ADF):** la hipótesis nula es que la serie tiene una raíz unitaria (no es estacionaria).
+- **Prueba KPSS:** la hipótesis nula es que la serie es estacionaria.
+
+Si ambas coinciden, la conclusión es sólida. Si no, se revisará con la gráfica de la serie y se comparará el ajuste con $d = 0$ y $d = 1$. Además, la función de autocorrelación (ACF) y la de autocorrelación parcial (PACF) de la serie, ya diferenciada si hace falta, orientan el orden de $p$ y $q$: una PACF que se corta sugiere un componente AR, y una ACF que se corta sugiere un componente MA.
+
+### Procedimiento de Box-Jenkins
+
+El modelo se construye en cuatro etapas:
+
+1. **Identificación.** Se evalúa la estacionariedad, se elige $d$ y se proponen órdenes $p$ y $q$ candidatos con la ACF y la PACF.
+2. **Estimación.** Se estiman los parámetros de los modelos candidatos por máxima verosimilitud.
+3. **Diagnóstico.** Se verifica que los residuales sean ruido blanco. Si no lo son, se vuelve a la identificación.
+4. **Pronóstico.** Con el modelo validado se calculan los pronósticos y sus intervalos.
+
+### Selección entre modelos candidatos
+
+Como la lectura visual de la ACF y la PACF es subjetiva, se complementa con una comparación sistemática: se estiman todas las combinaciones con $p$ y $q$ entre 0 y 3 (con el $d$ elegido) y se comparan con tres criterios de información, donde $L$ es la verosimilitud, $k$ el número de parámetros y $n$ el número de observaciones:
+
+$$AIC = -2\ln L + 2k \qquad AIC_c = AIC + \frac{2k(k+1)}{n-k-1} \qquad BIC = -2\ln L + k\ln n$$
+
+El AIC (Akaike, 1974) premia el ajuste y penaliza la complejidad; el AICc (Hurvich y Tsai, 1989) corrige el AIC en muestras pequeñas; y el BIC (Schwarz, 1978) penaliza más la complejidad y tiende a elegir modelos más sencillos. Se prefiere el modelo más sencillo cuando el ajuste es parecido (principio de parsimonia): se elige el de **menor AICc entre los que no rechazan la ausencia de autocorrelación residual** (Ljung-Box con 12 rezagos). Como referencia complementaria se usa la búsqueda automática de `forecast::auto.arima()` (Hyndman y Khandakar, 2008), pero la decisión final se justifica con el diagnóstico y no solo con el algoritmo.
+
+### Tratamiento del choque de 2020
+
+El pico de abril de 2020 es un valor atípico muy fuerte, de naturaleza excepcional (un cierre administrativo de la economía y no la dinámica ordinaria del mercado laboral), y puede distorsionar la estimación y alejar los residuales de la normalidad. La estrategia es ajustar el modelo con la serie completa, para responder la pregunta con todo el periodo, y **evaluar la sensibilidad** de los resultados de dos maneras: reestimando el mismo modelo con una variable de intervención (`covid`, igual a 1 entre marzo y septiembre de 2020 y a 0 en los demás meses, y fijada en 0 en el pronóstico) y reestimándolo solo con el periodo 2010-2019. Se reporta con claridad qué cambia y qué no (sección *Sensibilidad al choque de 2020*).
+
+### Validación fuera de muestra
+
+Para medir la calidad del pronóstico se hace una validación fuera de muestra: se estima el modelo con los datos hasta octubre de 2025 y se comparan sus pronósticos con los **últimos 12 meses observados** (noviembre de 2025 a octubre de 2026). Como referencia se usa el pronóstico ingenuo, que mantiene constante el último valor. Las métricas son la raíz del error cuadrático medio (RMSE), el error absoluto medio (MAE) y el error porcentual absoluto medio (MAPE), donde $y_t$ es el valor observado y $\hat y_t$ el pronosticado:
+
+$$RMSE = \sqrt{\frac{1}{h}\sum_{t=1}^{h}(y_t-\hat y_t)^2} \qquad MAE = \frac{1}{h}\sum_{t=1}^{h}|y_t-\hat y_t| \qquad MAPE = \frac{100}{h}\sum_{t=1}^{h}\left|\frac{y_t-\hat y_t}{y_t}\right|$$
+
+Después se reestima el modelo con la serie completa para obtener el pronóstico final.
+
+### Diagnóstico de los residuales
+
+Se aplicarán las pruebas de la siguiente tabla al modelo seleccionado:
+
+<div class="leyenda"><p>Tabla 7. Pruebas sobre los residuales</p></div>
+
+```{r pruebas, echo=FALSE}
+pruebas <- data.frame(
+  Prueba = c("Ljung-Box",
+             "Ljung-Box sobre residuales al cuadrado",
+             "Shapiro-Wilk y Jarque-Bera",
+             "t de Student para la media",
+             "ACF y PACF de los residuales",
+             "Raíces del polinomio AR y MA"),
+  `Hipótesis nula` = c("Los residuales no tienen autocorrelación",
+                       "No hay heterocedasticidad condicional (efecto ARCH)",
+                       "Los residuales siguen una distribución normal",
+                       "La media de los residuales es cero",
+                       "Ningún rezago sobresale de las bandas de confianza",
+                       "Las raíces están fuera del círculo unitario"),
+  `Qué verifica` = c("Que el modelo capturó la dependencia temporal",
+                     "Que la varianza de los errores es constante",
+                     "Normalidad, base de los intervalos de pronóstico",
+                     "Ausencia de sesgo sistemático",
+                     "Inspección gráfica de la autocorrelación restante",
+                     "Estacionariedad e invertibilidad del modelo"),
+  `Función en R` = c("Box.test(type = \"Ljung-Box\")",
+                     "Box.test(res^2, type = \"Ljung-Box\")",
+                     "shapiro.test(), tseries::jarque.bera.test()",
+                     "t.test()",
+                     "forecast::checkresiduals()",
+                     "forecast::autoplot() sobre el modelo"),
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+kable(pruebas)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+### Pronóstico y evaluación
+
+Se pronostican **12 observaciones** (de noviembre de 2026 a octubre de 2027), con intervalos de confianza del 80 % y del 95 %. Los intervalos suponen errores normales, independientes y de varianza constante, por lo que su confiabilidad depende de los resultados del diagnóstico; además, se ensanchan a medida que crece el horizonte, porque la incertidumbre se acumula (Hyndman y Athanasopoulos, 2021).
+
+### Resumen de las decisiones metodológicas
+
+La siguiente tabla resume las decisiones metodológicas tomadas en el estudio y su justificación.
+
+<div class="leyenda"><p>Tabla 8. Resumen de las decisiones metodológicas del estudio</p></div>
+
+```{r decisiones, echo=FALSE}
+decisiones <- data.frame(
+  Decisión = c("Periodo", "Variable", "Ajuste estacional", "Dato faltante",
+               "Choque de 2020", "Orden de diferenciación", "Selección del modelo",
+               "Validación", "Horizonte de pronóstico"),
+  Elección = c("01/2010 a 10/2026 (202 meses)",
+               "Niveles (puntos porcentuales)",
+               "Sin componente estacional",
+               "Interpolación lineal y marca en la columna imputado",
+               "Serie completa; sensibilidad con intervención (mar.-sep. 2020) y con 2010-2019",
+               "Pruebas ADF y KPSS (d = 0 o 1)",
+               "Menor AICc con residuales sin autocorrelación (p, q de 0 a 3)",
+               "Últimos 12 meses frente al pronóstico ingenuo",
+               "12 meses, con IC al 80 % y 95 %"),
+  Justificación = c("Posterior a la crisis financiera y con regímenes distintos del mercado laboral",
+                    "Es la unidad en la que se reporta y se interpreta el indicador",
+                    "La serie ya viene desestacionalizada por el BLS",
+                    "Un solo mes ausente; evita romper la regularidad de la serie",
+                    "Responde la pregunta con todo el periodo y evalúa cuánto depende del choque",
+                    "Se contrasta con la ACF, la PACF y los diagnósticos del modelo",
+                    "Equilibra ajuste y parsimonia y exige un diagnóstico aceptable",
+                    "Mide la capacidad predictiva real del modelo, no solo el ajuste",
+                    "Dentro del rango de 10 a 20 observaciones pedido en el taller"),
+  stringsAsFactors = FALSE
+)
+kable(decisiones, align = "ccc")
+```
+
+<div class="fuente"><p>Fuente: elaboración propia.</p></div>
+
+### Herramientas
+
+El análisis se realiza en R (R version 4.6.0 (2026-04-24 ucrt)), con los paquetes tidyverse (lectura y manejo de datos, gráficos), `zoo` (interpolación), `forecast` (versión 9.0.2; estimación, diagnóstico y pronóstico del ARIMA), `tseries` (pruebas ADF, KPSS y Jarque-Bera), `lmtest` (significancia de los coeficientes), `plotly` y `DT` (gráficos y tablas interactivos). El documento se genera con R Markdown y reconstruye todos los resultados a partir del archivo `base_final_desempleo_juvenil.csv` y del código de este archivo, sin pasos manuales.
+
+# Resultados del modelo
+
+```{r calculos_modelo, echo=FALSE}
+# =====================================================================
+# CÁLCULOS ADICIONALES DE LA SECCIÓN "RESULTADOS DEL MODELO"
+# (se apoyan en los objetos creados en el chunk "calculos")
+# =====================================================================
+fp_na   <- function(p) ifelse(is.na(p), "no calculable", fp(p))
+dec_tex <- function(x, d = 3) gsub(",", "{,}", fmt(abs(x), d), fixed = TRUE)
+pl      <- function(k, s, p) ifelse(k == 1, s, p)   # singular / plural
+
+## ---- A. Estacionariedad ampliada -------------------------------------
+pp_n <- pp.test(y); pp_d <- pp.test(diff(y))
+y_pre_ts   <- window(y, end = c(2019, 12))
+adf_pre_n  <- adf.test(y_pre_ts);  adf_pre_d  <- adf.test(diff(y_pre_ts))
+kpss_pre_n <- kpss.test(y_pre_ts); kpss_pre_d <- kpss.test(diff(y_pre_ts))
+
+fila_raiz <- function(serie, prueba, h0, obj, nula_es_raiz) {
+  p <- obj$p.value; rech <- p < 0.05
+  lect <- if (nula_es_raiz) { if (rech) "Estacionaria" else "Raíz unitaria" } else { if (rech) "No estacionaria" else "Estacionaria" }
+  tibble(Serie = serie, Prueba = prueba, `Hipótesis nula` = h0,
+         Estadístico = as.numeric(obj$statistic), `p-valor` = fp(p),
+         `Decisión (5 %)` = ifelse(rech, "Se rechaza H0", "No se rechaza H0"), Lectura = lect)
+}
+h0_raiz <- "Raíz unitaria (no estacionaria)"; h0_est <- "La serie es estacionaria"
+tab_est2 <- bind_rows(
+  fila_raiz("Nivel", "ADF", h0_raiz, adf_n, TRUE),
+  fila_raiz("Nivel", "Phillips-Perron", h0_raiz, pp_n, TRUE),
+  fila_raiz("Nivel", "KPSS", h0_est, kpss_n, FALSE),
+  fila_raiz("Primera diferencia", "ADF", h0_raiz, adf_d, TRUE),
+  fila_raiz("Primera diferencia", "Phillips-Perron", h0_raiz, pp_d, TRUE),
+  fila_raiz("Primera diferencia", "KPSS", h0_est, kpss_d, FALSE),
+  fila_raiz("Nivel (solo 2010-2019)", "ADF", h0_raiz, adf_pre_n, TRUE),
+  fila_raiz("Nivel (solo 2010-2019)", "KPSS", h0_est, kpss_pre_n, FALSE),
+  fila_raiz("Primera diferencia (solo 2010-2019)", "ADF", h0_raiz, adf_pre_d, TRUE),
+  fila_raiz("Primera diferencia (solo 2010-2019)", "KPSS", h0_est, kpss_pre_d, FALSE))
+
+n_raiz_niv    <- sum(c(adf_n$p.value > 0.05, pp_n$p.value > 0.05, kpss_n$p.value < 0.05))
+n_est_dif     <- sum(c(adf_d$p.value < 0.05, pp_d$p.value < 0.05, kpss_d$p.value > 0.05))
+n_raiz_pre    <- sum(c(adf_pre_n$p.value > 0.05, kpss_pre_n$p.value < 0.05))
+n_est_pre_dif <- sum(c(adf_pre_d$p.value < 0.05, kpss_pre_d$p.value > 0.05))
+
+mom <- function(x, nombre) {
+  x <- as.numeric(x); z <- x - mean(x)
+  tibble(Serie = nombre, Media = mean(x), `Desv. estándar` = sd(x), `Mínimo` = min(x), `Máximo` = max(x),
+         `Asimetría` = mean(z^3) / mean(z^2)^1.5, Curtosis = mean(z^4) / mean(z^2)^2,
+         `Autocorrelación (rezago 1)` = acf(x, plot = FALSE, lag.max = 1)$acf[2])
+}
+tab_mom <- bind_rows(mom(y, "Nivel (%)"), mom(diff(y), "Primera diferencia (p. p.)"))
+lb_dif  <- Box.test(diff(y), lag = 12, type = "Ljung-Box")
+
+p_niv <- "Serie en niveles (%)"; p_dif <- "Primera diferencia (p. p.)"
+df_est <- bind_rows(
+  tibble(fecha = datos$fecha, valor = as.numeric(y), panel = p_niv,
+         mm = as.numeric(zoo::rollmean(as.numeric(y), 12, fill = NA, align = "right"))),
+  tibble(fecha = datos$fecha[-1], valor = as.numeric(diff(y)), panel = p_dif,
+         mm = as.numeric(zoo::rollmean(as.numeric(diff(y)), 12, fill = NA, align = "right")))) %>%
+  mutate(panel = factor(panel, levels = c(p_niv, p_dif)))
+mm_niv <- df_est$mm[df_est$panel == p_niv]; mm_dif <- df_est$mm[df_est$panel == p_dif]
+i_max_dif <- which.max(abs(as.numeric(diff(y))))
+f_max_dif <- datos$fecha[i_max_dif + 1]; v_max_dif <- as.numeric(diff(y))[i_max_dif]
+sd_dif    <- sd(as.numeric(diff(y)))
+
+## ---- B. Identificación (ACF / PACF) ------------------------------------
+df_acf4 <- bind_rows(
+  acf_df(y, "ACF")         %>% mutate(panel = "ACF de la serie en niveles"),
+  acf_df(y, "PACF")        %>% mutate(panel = "PACF de la serie en niveles"),
+  acf_df(diff(y), "ACF")   %>% mutate(panel = "ACF de la primera diferencia"),
+  acf_df(diff(y), "PACF")  %>% mutate(panel = "PACF de la primera diferencia")) %>%
+  mutate(panel = factor(panel, levels = unique(panel)))
+bandas4 <- tibble(panel = factor(levels(df_acf4$panel), levels = levels(df_acf4$panel)),
+                  b = c(rep(1.96 / sqrt(length(y)), 2), rep(1.96 / sqrt(length(diff(y))), 2)))
+
+resumen_corr <- function(df, banda) {
+  d12 <- df %>% filter(rezago <= 12)
+  sg <- d12$rezago[abs(d12$valor) > banda]
+  im <- which.max(abs(d12$valor))
+  list(sig = sg, txt = if (length(sg)) paste(sg, collapse = ", ") else "ninguno",
+       mx = paste0(d12$rezago[im], " (", fmt(d12$valor[im], 3), ")"))
+}
+spec_id <- list(list("Nivel", "ACF", acf_df(y, "ACF"), 1.96 / sqrt(length(y))),
+                list("Nivel", "PACF", acf_df(y, "PACF"), 1.96 / sqrt(length(y))),
+                list("Primera diferencia", "ACF", acf_df(diff(y), "ACF"), 1.96 / sqrt(length(diff(y)))),
+                list("Primera diferencia", "PACF", acf_df(diff(y), "PACF"), 1.96 / sqrt(length(diff(y)))))
+tab_ident <- map_dfr(spec_id, function(s) {
+  r <- resumen_corr(s[[3]], s[[4]])
+  lect <- if (s[[1]] == "Nivel") {
+    if (s[[2]] == "ACF") "Decaimiento lento: señal de raíz unitaria"
+    else if (s[[3]]$valor[1] > 0.9) "Primer rezago cercano a 1 y resto bajo: serie integrada"
+    else "Primer rezago dominante"
+  } else {
+    if (length(r$sig) == 0) "Sin autocorrelación significativa: cercana a ruido blanco"
+    else paste0(length(r$sig), " rezago(s) fuera de la banda")
+  }
+  tibble(Serie = s[[1]], `Función` = s[[2]], `Rezagos fuera de la banda (1 a 12)` = r$txt,
+         `Mayor autocorrelación (rezago y valor)` = r$mx,
+         `Fuera de la banda (13 a 36)` = as.integer(sum(abs(s[[3]]$valor[s[[3]]$rezago > 12]) > s[[4]])),
+         Lectura = lect)
+})
+acf_yd  <- acf_df(y_d, "ACF"); pacf_yd <- acf_df(y_d, "PACF")
+sig_acf_d  <- acf_yd$rezago[acf_yd$rezago <= 12 & abs(acf_yd$valor) > banda_y]
+sig_pacf_d <- pacf_yd$rezago[pacf_yd$rezago <= 12 & abs(pacf_yd$valor) > banda_y]
+txt_lags <- function(sg, nombre) {
+  if (length(sg) == 0) paste0("la ", nombre, " no tiene ningún rezago fuera de la banda en los primeros 12")
+  else paste0("la ", nombre, " tiene ", length(sg), " ", pl(length(sg), "rezago", "rezagos"),
+              " fuera de la banda (", unir(as.character(sg)), ")")
+}
+max_ident <- max(c(0, sig_acf_d, sig_pacf_d))
+
+## ---- C. Comparación ampliada de modelos ----------------------------------
+min_aicc <- min(comparacion$AICc); min_bic <- min(comparacion$BIC)
+comp_ext <- comparacion %>%
+  mutate(`Δ AICc` = AICc - min_aicc, `Δ BIC` = BIC - min_bic,
+         `Peso de Akaike` = exp(-0.5 * `Δ AICc`) / sum(exp(-0.5 * `Δ AICc`)),
+         lb24 = map_dbl(Modelo, ~ lb_p(mods[[.x]], 24)))
+tab_comp2 <- comp_ext %>%
+  transmute(`Posición` = as.integer(row_number()), Modelo, `Parámetros`,
+            AIC, AICc, `Δ AICc`, BIC, `Δ BIC`, `Peso de Akaike`, `Sigma²`,
+            `Ljung-Box p (12)` = fp(lb12), `Ljung-Box p (24)` = fp(lb24),
+            Seleccionado = ifelse(Modelo == nom_final, "Sí", ""))
+n_cand    <- nrow(comparacion)
+n_eq      <- sum(comp_ext$`Δ AICc` < 2)
+nom_eq    <- comp_ext$Modelo[comp_ext$`Δ AICc` < 2]
+d_aicc_sel <- comp_ext$`Δ AICc`[comp_ext$Modelo == nom_final]
+d_bic_sel  <- comp_ext$`Δ BIC`[comp_ext$Modelo == nom_final]
+w_sel      <- comp_ext$`Peso de Akaike`[comp_ext$Modelo == nom_final]
+n_lb_ok    <- sum(comparacion$lb12 > 0.05)
+
+df_calor <- tibble(Modelo = names(mods),
+                   p = unname(map_int(mods, ~ as.integer(.x$arma[1]))),
+                   q = unname(map_int(mods, ~ as.integer(.x$arma[2]))),
+                   AICc = unname(map_dbl(mods, ~ .x$aicc)), BIC = unname(map_dbl(mods, ~ .x$bic))) %>%
+  filter(p <= 3, q <= 3) %>%
+  mutate(`Δ AICc` = AICc - min_aicc, `Δ BIC` = BIC - min_bic) %>%
+  pivot_longer(c(`Δ AICc`, `Δ BIC`), names_to = "criterio", values_to = "delta") %>%
+  group_by(criterio) %>%
+  mutate(etiqueta = fmt(delta, 1), col_txt = ifelse(delta < 0.5 * max(delta), "white", azul_osc)) %>%
+  ungroup() %>%
+  mutate(sel = Modelo == nom_final)
+
+## ---- D. Modelo final: coeficientes, ecuación e interpretación -----------
+etq_par <- function(n) {
+  k <- gsub("[^0-9]", "", n)
+  ifelse(grepl("^ar", n), paste0("AR(", k, ") φ", k),
+         ifelse(grepl("^ma", n), paste0("MA(", k, ") θ", k),
+                ifelse(n == "intercept", "Constante (μ)", ifelse(n == "drift", "Deriva", n))))
+}
+if (length(coef(modelo_final)) > 0) {
+  tab_coef2 <- tibble(`Parámetro` = etq_par(rownames(ct)), `Estimación` = ct[, 1],
+                      `Error estándar` = ct[, 2],
+                      `IC 95 % inf.` = ct[, 1] - 1.96 * ct[, 2], `IC 95 % sup.` = ct[, 1] + 1.96 * ct[, 2],
+                      z = ct[, 3], `p-valor` = fp(ct[, 4]),
+                      Significativo = ifelse(ct[, 4] < 0.05, "Sí (5 %)", "No"))
+} else tab_coef2 <- tibble(`Parámetro` = "(modelo sin coeficientes: paseo aleatorio)")
+
+poli_tex <- function(cf, tipo) {
+  trm <- vapply(seq_along(cf), function(i) {
+    pos <- if (tipo == "ar") cf[i] < 0 else cf[i] >= 0
+    paste0(if (pos) " + " else " - ", dec_tex(cf[i]), " B", if (i > 1) paste0("^{", i, "}") else "")
+  }, character(1))
+  paste0("(1", paste(trm, collapse = ""), ")")
+}
+y_term <- if ("intercept" %in% names(cf)) {
+  paste0("(y_t ", if (cf["intercept"] < 0) "+ " else "- ", dec_tex(cf["intercept"]), ")")
+} else "y_t"
+lhs <- paste0(if (length(ar_c)) poli_tex(ar_c, "ar") else "",
+              if (d_f > 0) paste0("(1 - B)", if (d_f > 1) paste0("^{", d_f, "}") else "") else "",
+              " ", y_term)
+rhs <- if (length(ma_c)) paste0(poli_tex(ma_c, "ma"), "\\,\\varepsilon_t") else "\\varepsilon_t"
+eq_final <- paste0("$$", lhs, " = ", rhs, ", \\qquad \\varepsilon_t \\sim N(0,\\ \\sigma^2 = ",
+                   gsub(",", "{,}", fmt(modelo_final$sigma2, 3), fixed = TRUE), ")$$")
+
+interp_coef <- function(n, v) {
+  k <- suppressWarnings(as.integer(gsub("[^0-9]", "", n))); vv <- fmt(v, 3)
+  base <- if (d_f == 1) "del cambio mensual de la tasa" else "de la tasa"
+  if (grepl("^ar", n)) {
+    paste0("- **AR(", k, "), φ", k, " = ", vv, ".** Peso ", base, " de hace ", k, " ", pl(k, "mes", "meses"), ". ",
+           if (v > 0) "El signo positivo indica inercia: una variación tiende a ser seguida por otra del mismo signo."
+           else "El signo negativo indica reversión parcial: una variación tiende a corregirse en parte después.")
+  } else if (grepl("^ma", n)) {
+    paste0("- **MA(", k, "), θ", k, " = ", vv, ".** Peso del error de pronóstico de hace ", k, " ", pl(k, "mes", "meses"), ". ",
+           if (v > 0) "El signo positivo indica que una sorpresa al alza (tasa mayor a la prevista) se refuerza en el cambio siguiente."
+           else "El signo negativo indica que una sorpresa se corrige en parte: tras un dato inesperadamente alto, el modelo anticipa un ajuste a la baja.")
+  } else if (n == "intercept") {
+    paste0("- **Constante, μ = ", vv, " %.** Nivel medio alrededor del cual fluctúa la serie.")
+  } else if (n == "drift") {
+    paste0("- **Deriva = ", vv, " p. p. por mes.** Cambio mensual medio incorporado al pronóstico.")
+  } else paste0("- **", n, " = ", vv, ".**")
+}
+txt_interp <- if (length(cf) > 0) paste(mapply(interp_coef, names(cf), as.numeric(cf)), collapse = "\n") else
+  "- El modelo no tiene coeficientes: el pronóstico es el último valor observado (paseo aleatorio)."
+
+## ---- E. Ajuste en la muestra ------------------------------------------------
+acc <- accuracy(modelo_final)[1, ]
+ga  <- function(nm) if (nm %in% names(acc)) unname(acc[nm]) else NA_real_
+tab_ajuste <- tibble(
+  Medida = c("Observaciones efectivas", "Parámetros estimados", "Log-verosimilitud", "Varianza del error (σ²)",
+             "AIC", "AICc", "BIC", "Error medio (ME)", "RMSE", "MAE", "MAPE (%)", "MASE",
+             "Autocorrelación de los residuales (rezago 1)"),
+  Valor = c(fmt(n - d_f, 0), fmt(length(coef(modelo_final)), 0), fmt(modelo_final$loglik, 2),
+            fmt(modelo_final$sigma2, 3), fmt(modelo_final$aic, 2), fmt(modelo_final$aicc, 2), fmt(modelo_final$bic, 2),
+            fmt(ga("ME"), 3), fmt(ga("RMSE"), 3), fmt(ga("MAE"), 3), fmt(ga("MAPE"), 2), fmt(ga("MASE"), 3),
+            fmt(ga("ACF1"), 3)),
+  `Qué mide` = c("Datos que usa la estimación tras diferenciar", "Tamaño del modelo",
+                 "Ajuste de los datos al modelo (mayor es mejor)", "Variabilidad no explicada",
+                 "Criterio de información de Akaike", "AIC con corrección de muestra pequeña",
+                 "Criterio bayesiano (penaliza más la complejidad)",
+                 "Sesgo promedio del pronóstico a un paso (cercano a 0)",
+                 "Error típico a un paso, en p. p.", "Error absoluto promedio, en p. p.",
+                 "Error relativo promedio", "Error frente al del pronóstico ingenuo (menor que 1 = mejor)",
+                 "Autocorrelación restante a un mes"))
+df_aj <- tibble(fecha = datos$fecha, Observado = as.numeric(y), Ajustado = as.numeric(fitted(modelo_final))) %>%
+  pivot_longer(-fecha, names_to = "serie", values_to = "valor")
+
+## ---- F. Validación fuera de muestra ampliada -------------------------------
+fc_dr   <- rwf(y_train, h = h_ho, drift = TRUE)
+fit_ets <- ets(y_train, model = "ZZN"); fc_ets <- forecast(fit_ets, h = h_ho)
+inc_auto <- !(nom_auto == nom_final && !("drift" %in% names(coef(auto))))
+if (inc_auto) {
+  fit_auto_ho <- Arima(y_train, order = c(auto$arma[1], auto$arma[6], auto$arma[2]),
+                       include.drift = ("drift" %in% names(coef(auto))))
+  fc_auto_ho <- forecast(fit_auto_ho, h = h_ho)
+}
+fc_ho_ic <- forecast(fit_ho, h = h_ho, level = c(80, 95))
+obs_ho <- as.numeric(y_test)
+cob80  <- mean(obs_ho >= as.numeric(fc_ho_ic$lower[, 1]) & obs_ho <= as.numeric(fc_ho_ic$upper[, 1]))
+cob95  <- mean(obs_ho >= as.numeric(fc_ho_ic$lower[, 2]) & obs_ho <= as.numeric(fc_ho_ic$upper[, 2]))
+
+met2 <- function(pred, obs) c(ME = mean(obs - pred), RMSE = sqrt(mean((obs - pred)^2)),
+                              MAE = mean(abs(obs - pred)), MAPE = 100 * mean(abs((obs - pred) / obs)))
+esc_ho <- mean(abs(diff(as.numeric(y_train))))
+pred_list <- list()
+pred_list[[nom_final]]                          <- as.numeric(fc_ho$mean)
+pred_list[["Ingenuo (último valor)"]]           <- as.numeric(fc_nv$mean)
+pred_list[["Ingenuo con deriva"]]               <- as.numeric(fc_dr$mean)
+pred_list[[paste0("Suavizamiento exponencial ", fit_ets$method)]] <- as.numeric(fc_ets$mean)
+if (inc_auto) pred_list[[paste0("auto.arima: ", nom_auto)]] <- as.numeric(fc_auto_ho$mean)
+rmse_nv <- unname(met2(pred_list[["Ingenuo (último valor)"]], obs_ho)["RMSE"])
+tab_val2 <- map_dfr(names(pred_list), function(nm) {
+  m <- met2(pred_list[[nm]], obs_ho)
+  tibble(Modelo = nm, `Sesgo (ME)` = unname(m["ME"]), RMSE = unname(m["RMSE"]), MAE = unname(m["MAE"]),
+         `MAPE (%)` = unname(m["MAPE"]), MASE = unname(m["MAE"]) / esc_ho,
+         `U de Theil` = unname(m["RMSE"]) / rmse_nv)
+}) %>% arrange(RMSE) %>% mutate(`Posición` = as.integer(row_number())) %>% select(`Posición`, everything())
+pos_ar   <- tab_val2$`Posición`[tab_val2$Modelo == nom_final]
+theil_ar <- tab_val2$`U de Theil`[tab_val2$Modelo == nom_final]
+sesgo_ho <- tab_val2$`Sesgo (ME)`[tab_val2$Modelo == nom_final]
+
+ar_ho <- as.numeric(fc_ho$mean); nv_ho <- as.numeric(fc_nv$mean)
+lo95_ho <- as.numeric(fc_ho_ic$lower[, 2]); hi95_ho <- as.numeric(fc_ho_ic$upper[, 2])
+tab_ho_det <- tibble(Mes = format(f_test, "%Y-%m"), Observado = obs_ho, `Pronóstico ARIMA` = ar_ho,
+                     `Error ARIMA` = obs_ho - ar_ho, `IC 95 % inf.` = lo95_ho, `IC 95 % sup.` = hi95_ho,
+                     `Dentro del IC 95 %` = ifelse(obs_ho >= lo95_ho & obs_ho <= hi95_ho, "Sí", "No"),
+                     `Pronóstico ingenuo` = nv_ho, `Error ingenuo` = obs_ho - nv_ho)
+i_peor <- which.max(abs(obs_ho - ar_ho))
+
+## ---- G. Validación con origen móvil -----------------------------------------
+n_orig <- 60; h_cv <- 12
+orig <- (n - n_orig):(n - 1)
+cv_ar <- matrix(NA_real_, length(orig), h_cv); cv_nv <- cv_ar; cv_obs <- cv_ar
+for (i in seq_along(orig)) {
+  t0 <- orig[i]; hh <- min(h_cv, n - t0)
+  y_i <- ts(y[1:t0], start = start(y), frequency = 12)
+  f_ar <- tryCatch(as.numeric(forecast(Arima(y_i, order = c(p_f, d_f, q_f)), h = hh)$mean),
+                   error = function(e) rep(NA_real_, hh))
+  cv_ar[i, 1:hh]  <- f_ar
+  cv_nv[i, 1:hh]  <- rep(y[t0], hh)
+  cv_obs[i, 1:hh] <- y[(t0 + 1):(t0 + hh)]
+}
+e_ar <- cv_obs - cv_ar; e_nv <- cv_obs - cv_nv
+hs <- c(1, 2, 3, 6, 9, 12)
+tab_cv <- map_dfr(hs, function(k) {
+  ea <- e_ar[, k]; en <- e_nv[, k]; ok <- !is.na(ea) & !is.na(en); ea <- ea[ok]; en <- en[ok]
+  dmp <- tryCatch(dm.test(ea, en, h = k, power = 2)$p.value, error = function(e) NA_real_)
+  tibble(`Horizonte (meses)` = as.integer(k), `Orígenes` = as.integer(sum(ok)),
+         `RMSE ARIMA` = sqrt(mean(ea^2)), `RMSE ingenuo` = sqrt(mean(en^2)),
+         `MAE ARIMA` = mean(abs(ea)), `MAE ingenuo` = mean(abs(en)),
+         `Razón de RMSE` = sqrt(mean(ea^2)) / sqrt(mean(en^2)), `Diebold-Mariano (p)` = fp_na(dmp))
+})
+n_mej_cv <- sum(tab_cv$`RMSE ARIMA` < tab_cv$`RMSE ingenuo`)
+f_or_ini <- datos$fecha[orig[1]]; f_or_fin <- datos$fecha[orig[length(orig)]]
+df_cv <- tab_cv %>% transmute(h = `Horizonte (meses)`, ARIMA = `RMSE ARIMA`, Ingenuo = `RMSE ingenuo`) %>%
+  pivot_longer(-h, names_to = "modelo", values_to = "RMSE")
+
+## ---- H. Pronóstico: indicadores, probabilidades y alternativas -------------
+se_fc <- (tab_fc_num$hi95 - tab_fc_num$lo95) / (2 * qnorm(0.975))
+razon_ancho <- ancho95_fin / ancho95_ini
+tab_fc2 <- tibble(Mes = format(fechas_fc, "%Y-%m"), `Pronóstico` = tab_fc_num$pron,
+                  `Cambio frente al último dato (p. p.)` = tab_fc_num$pron - v_ult,
+                  `IC 80 % inf.` = tab_fc_num$lo80, `IC 80 % sup.` = tab_fc_num$hi80,
+                  `IC 95 % inf.` = tab_fc_num$lo95, `IC 95 % sup.` = tab_fc_num$hi95,
+                  `Amplitud IC 95 % (p. p.)` = tab_fc_num$hi95 - tab_fc_num$lo95)
+tab_res_fc <- tibble(
+  Indicador = c("Último dato observado", "Pronóstico a 1 mes", "Pronóstico a 6 meses", paste0("Pronóstico a ", h, " meses"),
+                "Mínimo del horizonte", "Máximo del horizonte", paste0("Cambio a ", h, " meses frente al último dato"),
+                "Amplitud del IC 80 % al final del horizonte", "Amplitud del IC 95 % al final del horizonte"),
+  Fecha = c(fecha_es(f_fin), fecha_es(fechas_fc[1]), fecha_es(fechas_fc[6]), fecha_es(fechas_fc[h]),
+            fecha_es(fechas_fc[which.min(tab_fc_num$pron)]), fecha_es(fechas_fc[which.max(tab_fc_num$pron)]),
+            "—", fecha_es(fechas_fc[h]), fecha_es(fechas_fc[h])),
+  Valor = c(paste0(fmt(v_ult, 2), " %"), paste0(fmt(tab_fc_num$pron[1], 2), " %"), paste0(fmt(tab_fc_num$pron[6], 2), " %"),
+            paste0(fmt(pron_fin, 2), " %"), paste0(fmt(pron_min, 2), " %"), paste0(fmt(pron_max, 2), " %"),
+            paste0(fmt(dif_ult, 2), " p. p."), paste0(fmt(tab_fc_num$hi80[h] - tab_fc_num$lo80[h], 2), " p. p."),
+            paste0(fmt(ancho95_fin, 2), " p. p.")))
+
+hz  <- c(1, 3, 6, 9, 12); hz <- hz[hz <= h]
+umb <- sort(unique(round(c(v_ult - 1, v_ult, v_ult + 1, 10), 1)))
+tab_prob <- map_dfr(umb, function(u) {
+  pr  <- sapply(hz, function(k) 1 - pnorm(u, mean = tab_fc_num$pron[k], sd = se_fc[k]))
+  out <- tibble(Umbral = paste0("Tasa > ", fmt(u, 1), " %"))
+  for (j in seq_along(hz)) out[[paste0("A ", hz[j], " ", pl(hz[j], "mes", "meses"))]] <- paste0(fmt(100 * pr[j], 0), " %")
+  out
+})
+p_sup_ult <- 1 - pnorm(v_ult, mean = tab_fc_num$pron[h], sd = se_fc[h])
+
+df_amp <- tibble(h = 1:h, `IC 80 %` = tab_fc_num$hi80 - tab_fc_num$lo80, `IC 95 %` = tab_fc_num$hi95 - tab_fc_num$lo95,
+                 `Referencia √h (paseo aleatorio)` = ancho95_ini * sqrt(1:h)) %>%
+  pivot_longer(-h, names_to = "serie", values_to = "amplitud")
+
+fc_ets_full <- forecast(ets(y, model = "ZZN"), h = h)
+fc_dr_full  <- rwf(y, h = h, drift = TRUE)
+alt <- tibble(fecha = fechas_fc, modelo = nom_final, valor = tab_fc_num$pron)
+if (inc_auto) alt <- bind_rows(alt, tibble(fecha = fechas_fc, modelo = paste0("auto.arima: ", nom_auto),
+                                           valor = as.numeric(forecast(auto, h = h)$mean)))
+alt <- bind_rows(alt,
+                 tibble(fecha = fechas_fc, modelo = "ETS", valor = as.numeric(fc_ets_full$mean)),
+                 tibble(fecha = fechas_fc, modelo = "Ingenuo con deriva", valor = as.numeric(fc_dr_full$mean)),
+                 tibble(fecha = fechas_fc, modelo = "ARIMA con intervención COVID-19", valor = pron_cov))
+tab_alt <- alt %>% mutate(Mes = format(fecha, "%Y-%m")) %>% select(-fecha) %>%
+  pivot_wider(names_from = modelo, values_from = valor)
+col_alt <- setdiff(names(tab_alt), "Mes")
+tab_alt$`Rango entre modelos (p. p.)` <- apply(tab_alt[col_alt], 1, function(r) max(r) - min(r))
+rng_alt_max <- max(tab_alt$`Rango entre modelos (p. p.)`); rng_alt_fin <- tab_alt$`Rango entre modelos (p. p.)`[h]
+alt_min_fin <- min(tab_alt[h, col_alt]); alt_max_fin <- max(tab_alt[h, col_alt])
+n_alt_en_ic <- sum(unlist(tab_alt[h, col_alt]) >= tab_fc_num$lo80[h] & unlist(tab_alt[h, col_alt]) <= tab_fc_num$hi80[h])
+
+## ---- I. Textos dinámicos --------------------------------------------------------
+txt_res_est <- paste0("La serie en niveles ", if (n_raiz_niv >= 2) "no es estacionaria" else "no muestra una evidencia clara de raíz unitaria",
+  " (", n_raiz_niv, " de 3 pruebas indican raíz unitaria) y la primera diferencia ",
+  if (n_est_dif >= 2) "sí lo es" else "solo lo es parcialmente", " (", n_est_dif, " de 3 pruebas); se adopta **d = ", d_sel, "**.")
+txt_res_mod <- paste0("De ", n_cand, " modelos candidatos se seleccionó **", nom_final, "** (", length(coef(modelo_final)),
+  " ", pl(length(coef(modelo_final)), "parámetro", "parámetros"), "; Δ AICc = ", fmt(d_aicc_sel, 2), "; Ljung-Box p ", fmt_p(lb12$p.value), ").")
+txt_res_val <- paste0("En la ventana de ", h_ho, " meses, el ARIMA obtuvo un RMSE de ", fmt(m_ar["RMSE"], 2), " p. p. frente a ",
+  fmt(m_nv["RMSE"], 2), " p. p. del ingenuo; con origen móvil mejora al ingenuo en ", n_mej_cv, " de ", nrow(tab_cv), " horizontes evaluados.")
+txt_res_fc <- paste0("El pronóstico a ", h, " meses termina en **", fmt(pron_fin, 1), " %** (IC 95 %: ", fmt(lo95_fin, 1), " % a ",
+  fmt(hi95_fin, 1), " %), con una amplitud del intervalo que se multiplica por ", fmt(razon_ancho, 1), " entre el primer y el último mes.")
+```
+
+```{r tarjetas_modelo, results='asis', echo=FALSE}
+cat("\n")
+tarjetas(c(nom_final, fmt(modelo_final$aicc, 1), paste0(fmt(m_ar["RMSE"], 2), " p. p."),
+           paste0(fmt(100 * cob95, 0), " %"), paste0(fmt(pron_fin, 1), " %")),
+         c("Modelo seleccionado", "AICc del modelo", paste0("RMSE en los últimos ", h_ho, " meses"),
+           "Cobertura del IC 95 % (validación)", paste0("Pronóstico a ", format(fechas_fc[h], "%m/%Y"))))
+cat("\n")
+```
+
+Esta sección sigue el orden del procedimiento de Box y Jenkins: (1) se determina el orden de diferenciación con evidencia gráfica y pruebas de raíz unitaria; (2) se identifican órdenes tentativos con la ACF y la PACF; (3) se comparan sistemáticamente los modelos candidatos; (4) se presentan la ecuación y los coeficientes del modelo final; (5) se evalúa su ajuste dentro de la muestra; (6) se valida su capacidad de pronóstico fuera de la muestra con dos esquemas (una ventana final de `r h_ho` meses y una validación con origen móvil); y (7) se genera el pronóstico a `r h` meses con intervalos de confianza, probabilidades de umbral y una comparación con modelos alternativos. Las pruebas detalladas sobre los residuales se presentan en la sección *Diagnóstico del modelo*.
+
+::: {.resumen}
+**Resumen de los resultados del modelo**
+
+- **Estacionariedad.** `r txt_res_est`
+- **Selección.** `r txt_res_mod`
+- **Validación.** `r txt_res_val`
+- **Pronóstico.** `r txt_res_fc`
+:::
+
+## Estacionariedad y orden de diferenciación
+
+### Evidencia gráfica
+
+<div class="leyenda"><p>Figura 5. Serie en niveles (arriba) y en primera diferencia (abajo), con su media móvil de 12 meses (línea morada punteada). La línea vertical marca abril de 2020.</p></div>
+
+```{r fig_estac}
+p <- ggplot(df_est, aes(fecha, valor)) +
+  geom_vline(xintercept = as.numeric(as.Date("2020-04-01")), linetype = "dotted", color = "gray50") +
+  geom_line(color = azul_med, linewidth = 0.6) +
+  geom_point(aes(text = paste0(format(fecha, "%m/%Y"), ": ", fmt(valor, 1))), color = azul_osc, size = 0.7) +
+  geom_line(aes(y = mm), color = acento, linewidth = 0.9, linetype = "dashed", na.rm = TRUE) +
+  facet_wrap(~panel, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL) + tema_gg
+plt(p, tooltip = "text", height = 560)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+`r paste0("En el panel superior, la media móvil de 12 meses de la serie en niveles se desplaza entre ", fmt(min(mm_niv, na.rm = TRUE), 1), " % y ", fmt(max(mm_niv, na.rm = TRUE), 1), " %: la media no es constante, sino que acompaña las fases del ciclo (descenso hasta 2019, salto en 2020, normalización y repunte reciente), lo que contradice la estacionariedad. En el panel inferior, la primera diferencia no muestra tendencia sostenida: su media móvil cruza el cero y se mueve entre ", fmt(min(mm_dif, na.rm = TRUE), 1), " y ", fmt(max(mm_dif, na.rm = TRUE), 1), " p. p., con los valores extremos asociados al choque de 2020. La observación más extrema es ", fecha_es(f_max_dif), ", con un cambio de ", fmt(v_max_dif, 1), " p. p., equivalente a ", fmt(abs(v_max_dif) / sd_dif, 1), " desviaciones estándar de los cambios mensuales.")`
+
+### Pruebas formales de raíz unitaria
+
+<div class="leyenda"><p>Tabla 12. Pruebas de raíz unitaria y de estacionariedad (ADF y Phillips-Perron: H0 = raíz unitaria; KPSS: H0 = estacionariedad)</p></div>
+
+```{r tabla_estac2, echo=FALSE}
+tab_k(tab_est2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+Se aplicaron tres pruebas que se complementan: ADF, Phillips-Perron (PP) y KPSS. ADF y PP tienen como hipótesis nula la raíz unitaria, por lo que un p-valor pequeño es evidencia de estacionariedad; KPSS invierte la hipótesis y un p-valor pequeño es evidencia en contra de ella. PP corrige de forma no paramétrica la autocorrelación y la heterocedasticidad de los errores, lo que la hace menos sensible a un choque como el de 2020. Los p-valores de `tseries` se interpolan en tablas, de modo que los de KPSS quedan acotados entre 0,01 y 0,10 y los de ADF entre 0,01 y 0,99.
+
+En niveles, la prueba ADF arroja un p-valor `r fmt_p(adf_n$p.value)`, la PP `r fmt_p(pp_n$p.value)` y la KPSS `r fmt_p(kpss_n$p.value)`: `r n_raiz_niv` de las 3 pruebas apuntan a una raíz unitaria. En primera diferencia, los p-valores son `r fmt_p(adf_d$p.value)` (ADF), `r fmt_p(pp_d$p.value)` (PP) y `r fmt_p(kpss_d$p.value)` (KPSS), y `r n_est_dif` de las 3 pruebas indican estacionariedad. `r if (nivel_no_est & dif_est) "Las pruebas coinciden en que la serie en niveles no es estacionaria y la primera diferencia sí lo es, de modo que se adopta d = 1." else if (nivel_no_est) "Al menos una prueba indica que la serie en niveles no es estacionaria, por lo que se adopta d = 1; las pruebas sobre la primera diferencia no coinciden del todo, un resultado que conviene leer con cautela por la influencia del choque de 2020." else "Las pruebas no detectan raíz unitaria en niveles, por lo que se adopta d = 0."` La función `ndiffs` sugiere `r nd_sug` `r pl(nd_sug, "diferencia", "diferencias")`.
+
+Como el choque de 2020 puede distorsionar las pruebas de raíz unitaria, estas se repitieron con el periodo 2010-2019. Allí, `r n_raiz_pre` de 2 pruebas señalan raíz unitaria en niveles y `r n_est_pre_dif` de 2 indican estacionariedad en la diferencia, `r if (n_raiz_pre >= 1 & n_est_pre_dif >= 1) "de modo que la decisión de diferenciar una vez no depende de la pandemia." else "un resultado distinto del de la muestra completa que confirma la influencia del choque de 2020 sobre las pruebas."`
+
+<div class="leyenda"><p>Tabla 13. Momentos de la serie en niveles y en primera diferencia</p></div>
+
+```{r tabla_mom, echo=FALSE}
+tab_k(tab_mom, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La Tabla 13 resume el efecto de diferenciar. En niveles, la autocorrelación de primer orden es de `r fmt(tab_mom[["Autocorrelación (rezago 1)"]][1], 3)`, típica de una serie integrada. En primera diferencia baja a `r fmt(tab_mom[["Autocorrelación (rezago 1)"]][2], 3)`, y la desviación estándar pasa de `r fmt(tab_mom[["Desv. estándar"]][1], 2)` % a `r fmt(tab_mom[["Desv. estándar"]][2], 2)` p. p. La curtosis de la diferencia (`r fmt(tab_mom$Curtosis[2], 1)`, frente a 3 de una normal) anticipa colas pesadas, producto del salto de abril de 2020. La prueba de Ljung-Box sobre la primera diferencia (12 rezagos) da un p-valor `r fmt_p(lb_dif$p.value)`, `r if (lb_dif$p.value < 0.05) "por lo que la diferencia conserva autocorrelación y hay estructura que un ARMA puede capturar." else "es decir, la diferencia es casi ruido blanco y un paseo aleatorio (ARIMA(0,1,0)) es un candidato razonable."`
+
+### Identificación con la ACF y la PACF
+
+<div class="leyenda"><p>Figura 6. ACF y PACF de la serie en niveles (arriba) y en primera diferencia (abajo). Las líneas moradas marcan ±1,96/√n.</p></div>
+
+```{r fig_acf}
+df_acf4 <- df_acf4 %>%
+  mutate(tipo_grafica = ifelse(grepl("^ACF", panel), "ACF", "PACF"))
+p <- ggplot(df_acf4, aes(rezago, valor)) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  
+  geom_hline(data = bandas4, aes(yintercept = b), linetype = "dashed", color = azul_osc) +
+  geom_hline(data = bandas4, aes(yintercept = -b), linetype = "dashed", color = azul_osc) +
+  geom_col(aes(fill = tipo_grafica, text = paste0("Rezago ", rezago, ": ", fmt(valor, 3))), width = 0.4) +
+  scale_fill_manual(values = c("ACF" = acento, "PACF" = azul_med), guide = "none") +
+  
+  facet_wrap(~panel, ncol = 2, scales = "free_y") +
+  labs(x = "Rezago (meses)", y = "Correlación") + 
+  tema_gg +
+  theme(
+    plot.margin = margin(t = 10, r = 20, b = 15, l = 25),
+    strip.background = element_rect(fill = "#B8AAE7", color = NA)
+  )
+plt(p, tooltip = "text", height = 560)
+```
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 14. Lectura de la ACF y la PACF (bandas de ±1,96/√n)</p></div>
+
+```{r tabla_ident, echo=FALSE}
+tab_k(tab_ident, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La ACF de la serie en niveles decae muy lentamente y su PACF tiene un primer rezago cercano a 1, el patrón característico de una serie con raíz unitaria que justifica diferenciar. En la serie `r if (d_sel == 1) "diferenciada" else "en niveles"`, `r txt_lags(sig_acf_d, "ACF")` y `r txt_lags(sig_pacf_d, "PACF")`. `r if (max_ident == 0) "Como ninguna de las dos funciones muestra estructura clara, la identificación visual apunta a un modelo con muy pocos términos, incluido el paseo aleatorio con d = 1." else paste0("El rezago significativo más alto (", max_ident, ") ", if (max_ident <= 3) "queda dentro de la rejilla de búsqueda (p y q entre 0 y 3), que cubre así los órdenes sugeridos." else "supera el límite de la rejilla de búsqueda (p y q entre 0 y 3), lo que se discute como limitación.")` Fuera de los primeros 12 rezagos, los picos aislados que aparecen en la Tabla 14 son compatibles con el azar (con 36 rezagos y un nivel de 5 % se esperan unos 2 falsos positivos), y la ausencia de estacionalidad, esperable en una serie desestacionalizada, se verifica después en los residuales (rezagos 12 y 24). Dado que la lectura visual es subjetiva, se complementa con la comparación sistemática de la sección siguiente.
+
+## Selección del modelo
+
+Se estimaron las `r nrow(grid)` combinaciones de ARIMA(p, `r d_sel`, q) con p y q entre 0 y 3, y se añadió el modelo propuesto por `auto.arima` si estaba fuera de la rejilla. Todos tienen el mismo orden de diferenciación y se estiman sobre la misma serie, por lo que sus criterios de información son comparables. Además de AIC, AICc y BIC se reportan la diferencia de cada criterio respecto del mejor (Δ), el peso de Akaike (la probabilidad relativa de que el modelo sea el mejor del conjunto, calculada con el AICc) y el p-valor de Ljung-Box con 12 y 24 rezagos.
+
+<div class="leyenda"><p>Tabla 15. Comparación de modelos candidatos (ordenados por AICc; d = `r d_sel`)</p></div>
+
+```{r tabla_comp2, echo=FALSE}
+tab_k(tab_comp2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Figura 7. Mapa de calor de las diferencias de AICc y BIC respecto del mejor modelo de la rejilla (menor es mejor). El recuadro morada marca el modelo seleccionado.</p></div>
+
+```{r fig_calor}
+p <- ggplot(df_calor, aes(factor(q), factor(p), fill = delta,
+                          text = paste0(Modelo, "<br>", criterio, ": ", fmt(delta, 2)))) +
+  geom_tile(color = "white") +
+  geom_tile(data = filter(df_calor, sel), fill = NA, color = acento, linewidth = 1.3) +
+  geom_text(aes(label = etiqueta, color = col_txt), size = 3) +
+  scale_color_identity() +
+  scale_fill_gradient(low = "#2C7A82", high = "#E2F4F5") +
+  
+  facet_wrap(~criterio) +
+  labs(x = "Orden de media móvil (q)", y = "Orden autorregresivo (p)") + 
+  tema_gg +
+  theme(
+    strip.background = element_rect(fill = "#B8AAE7", color = NA),
+    plot.margin = margin(t = 10, r = 15, b = 15, l = 25)
+  )
+plt(p, tooltip = "text", height = 420)
+
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El modelo con menor AICc es **`r top_aicc`** y el de menor BIC es **`r bic_min`**; la búsqueda automática con `auto.arima` propone **`r nom_auto`**. `r if (n_eq > 1) paste0("Hay ", n_eq, " modelos con una diferencia de AICc menor a 2 respecto del mejor (", unir(nom_eq), "), que según la regla práctica de Burnham y Anderson se consideran estadísticamente equivalentes; entre ellos se prefiere el más parsimonioso que pase el diagnóstico.") else "Solo el mejor modelo está a menos de 2 unidades de AICc de sí mismo, de modo que ningún otro candidato es equivalente."` De los `r n_cand` modelos, `r n_lb_ok` superan la prueba de Ljung-Box con 12 rezagos. `r if (sel_dif) paste0("Como el modelo de menor AICc no la supera, se seleccionó el siguiente de la tabla que sí lo hace: **", nom_final, "** (Δ AICc = ", fmt(d_aicc_sel, 2), "; Δ BIC = ", fmt(d_bic_sel, 2), "; peso de Akaike de ", fmt(100 * w_sel, 1), " %).") else paste0("El modelo de menor AICc además supera la prueba de Ljung-Box con 12 rezagos (p ", fmt_p(comparacion$lb12[1]), "), por lo que es el modelo seleccionado (peso de Akaike de ", fmt(100 * w_sel, 1), " %).")` Tiene `r length(coef(modelo_final))` `r pl(length(coef(modelo_final)), "parámetro", "parámetros")`, lo que `r if (length(coef(modelo_final)) <= 4) "es consistente con el principio de parsimonia" else "es un número moderado de parámetros"`. `r if (bic_min != nom_final) paste0("El BIC, que penaliza más la complejidad, favorece a ", bic_min, "; la diferencia es de ", fmt(d_bic_sel, 2), " unidades para el modelo seleccionado, así que la elección no es sensible al criterio de forma decisiva.") else "El BIC coincide con la elección, lo que refuerza su solidez."`
+
+## Modelo final y coeficientes
+
+El modelo seleccionado es un **`r nom_final`**. Con el operador de rezago B, y con los coeficientes estimados, su ecuación es:
+
+`r eq_final`
+
+<div class="leyenda"><p>Tabla 16. Coeficientes estimados del modelo `r nom_final` con intervalos de confianza del 95 %</p></div>
+
+```{r tabla_coef2, echo=FALSE}
+tab_k(tab_coef2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+`r if (n_coef_ns == 0) "Todos los coeficientes son estadísticamente significativos al 5 %, y sus intervalos de confianza no incluyen el cero." else paste0("Hay ", n_coef_ns, " ", pl(n_coef_ns, "coeficiente que no es significativo", "coeficientes que no son significativos"), " al 5 %; se ", pl(n_coef_ns, "conserva", "conservan"), " porque el modelo seleccionado supera el diagnóstico y es el de menor AICc entre los aceptables.")` Su lectura es la siguiente:
+
+```{r interp_coef, results='asis', echo=FALSE}
+cat("\n", txt_interp, "\n\n", sep = "")
+```
+
+`r if (d_f == 1) "Como el modelo incluye una diferencia y no tiene constante ni deriva, el pronóstico a largo plazo no converge a una media: se ancla en el último nivel observado y los términos AR y MA solo corrigen el corto plazo." else "Como el modelo no está diferenciado, el pronóstico tiende hacia la media estimada de la serie."`
+
+## Ajuste del modelo en la muestra
+
+<div class="leyenda"><p>Tabla 17. Medidas de ajuste del modelo seleccionado dentro de la muestra</p></div>
+
+```{r tabla_ajuste, echo=FALSE}
+tab_k(tab_ajuste, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Figura 8. Tasa de desempleo observada y valores ajustados (pronóstico a un paso) por el modelo.</p></div>
+
+```{r fig_ajuste}
+p <- ggplot(df_aj, aes(fecha, valor, color = serie, group = serie,
+                       text = paste0(serie, " (", format(fecha, "%m/%Y"), "): ", fmt(valor, 1), " %"))) +
+  geom_line(linewidth = 0.8) +
+  scale_color_manual(values = c(Observado = azul_osc, Ajustado = acento)) +
+  labs(x = NULL, y = "Tasa de desempleo (%)") + tema_gg
+plt(p, tooltip = "text", height = 400)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+Dentro de la muestra, el modelo tiene un error típico a un paso (RMSE) de `r fmt(ga("RMSE"), 2)` p. p. y un error absoluto medio de `r fmt(ga("MAE"), 2)` p. p. (MAPE de `r fmt(ga("MAPE"), 1)` %). El sesgo (`r fmt(ga("ME"), 3)` p. p.) es prácticamente nulo. `r if (!is.na(ga("MASE"))) paste0("El MASE de ", fmt(ga("MASE"), 2), " ", if (ga("MASE") < 1) "indica que el modelo mejora al pronóstico ingenuo a un paso dentro de la muestra." else "indica que el modelo no mejora al pronóstico ingenuo a un paso dentro de la muestra.")` En la Figura 8 las dos curvas casi se superponen, algo esperable en un modelo con una diferencia, cuyo pronóstico a un paso parte del dato anterior; el mayor desajuste se concentra en el choque de 2020, cuando el modelo no pudo anticipar el salto. Por ello, el ajuste dentro de la muestra no basta para juzgar la calidad predictiva, que se evalúa a continuación fuera de ella.
+
+## Validación fuera de muestra
+
+La validación se hizo con dos esquemas complementarios. El primero reestima el modelo con los datos hasta `r fecha_es(f_test[1] %m-% months(1))` (el último dato de entrenamiento es el mes imputado) y compara su pronóstico con los `r h_ho` meses siguientes, junto con cuatro referentes: el pronóstico ingenuo, el ingenuo con deriva, un suavizamiento exponencial (ETS, sin estacionalidad) y `auto.arima`. El segundo, de origen móvil, repite el ejercicio con `r n_orig` orígenes sucesivos y evalúa horizontes de 1 a 12 meses.
+
+### Ventana de los últimos `r h_ho` meses
+
+<div class="leyenda"><p>Tabla 18. Error de pronóstico en los últimos `r h_ho` meses según el modelo (ordenados por RMSE)</p></div>
+
+```{r tabla_val2, echo=FALSE}
+tab_k(tab_val2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Figura 9. Pronóstico de los últimos 12 meses frente a lo observado, con el intervalo de confianza del 95 % del ARIMA (banda azul).</p></div>
+
+```{r fig_val2}
+df_ho2 <- bind_rows(
+  tibble(fecha = datos$fecha[(n - 35):n], valor = datos$desempleo[(n - 35):n], serie = "Observado"),
+  tibble(fecha = f_test, valor = ar_ho, serie = nom_final),
+  tibble(fecha = f_test, valor = nv_ho, serie = "Ingenuo"),
+  tibble(fecha = f_test, valor = as.numeric(fc_ets$mean), serie = "ETS"))
+ic_ho <- tibble(fecha = f_test, lo = lo95_ho, hi = hi95_ho)
+p <- ggplot() +
+  geom_ribbon(data = ic_ho, aes(fecha, ymin = lo, ymax = hi), fill = azul_cla, alpha = 0.9) +
+  geom_vline(xintercept = as.numeric(f_test[1]), linetype = "dashed", color = "gray50") +
+  geom_line(data = df_ho2, aes(fecha, valor, color = serie, group = serie), linewidth = 0.9) +
+  geom_point(data = df_ho2, aes(fecha, valor, color = serie,
+                                text = paste0(serie, " (", format(fecha, "%m/%Y"), "): ", fmt(valor, 1), " %")), 
+             size = 1.6) +
+  scale_color_manual(values = setNames(c(azul_osc, acento, "#5B8FB9", azul_med), c("Observado", nom_final, "Ingenuo", "ETS"))) +
+  labs(x = NULL, y = "Tasa de desempleo (%)") + tema_gg
+
+plt(p, tooltip = "text", height = 420)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El ARIMA `r if (mejora_ho) "mejora" else "no mejora"` al pronóstico ingenuo en la ventana de validación: su RMSE es de `r fmt(m_ar["RMSE"], 2)` p. p. frente a `r fmt(m_nv["RMSE"], 2)` p. p. del ingenuo (U de Theil de `r fmt(theil_ar, 2)`), y su MAPE de `r fmt(m_ar["MAPE"], 1)` % frente a `r fmt(m_nv["MAPE"], 1)` %. Entre los `r nrow(tab_val2)` modelos comparados ocupa el lugar `r pos_ar` por RMSE. Su sesgo medio es de `r fmt(sesgo_ho, 2)` p. p. (`r if (sesgo_ho > 0) "la tasa observada resultó en promedio mayor a la pronosticada" else "la tasa observada resultó en promedio menor a la pronosticada"`). Los valores observados cayeron dentro del intervalo de confianza del 80 % en `r fmt(100 * cob80, 0)` % de los meses y dentro del de 95 % en `r fmt(100 * cob95, 0)` %, frente a coberturas nominales de 80 % y 95 %.
+
+<div class="leyenda"><p>Figura 10. Error de pronóstico mes a mes (observado menos pronosticado) del ARIMA y del pronóstico ingenuo.</p></div>
+
+```{r fig_err_ho}
+df_err <- tibble(fecha = rep(f_test, 2), error = c(obs_ho - ar_ho, obs_ho - nv_ho),
+                 modelo = rep(c(nom_final, "Ingenuo"), each = h_ho))
+
+p <- ggplot(df_err, aes(fecha, error, fill = modelo,
+                        text = paste0(modelo, " (", format(fecha, "%m/%Y"), "): ", fmt(error, 2), " p. p."))) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = setNames(c(acento, "#5B8FB9"), c(nom_final, "Ingenuo"))) +
+  labs(x = NULL, y = "Error (p. p.)") + tema_gg
+
+plt(p, tooltip = "text", height = 380)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 19. Detalle mes a mes de la validación (últimos 12 meses)</p></div>
+
+```{r tabla_ho_det, echo=FALSE}
+tab_k(tab_ho_det, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El mayor error del ARIMA se registra en `r fecha_es(f_test[i_peor])`, con `r fmt(abs(obs_ho[i_peor] - ar_ho[i_peor]), 2)` p. p. de diferencia entre lo observado (`r fmt(obs_ho[i_peor], 1)` %) y lo pronosticado (`r fmt(ar_ho[i_peor], 1)` %). `r if (mejora_ho) "Esto respalda el uso del modelo para pronosticar, aunque con solo 12 meses de prueba la evidencia es limitada." else "En series muy persistentes y ruidosas, el pronóstico ingenuo es un referente difícil de superar; este resultado se discute como limitación y sugiere interpretar el pronóstico como un escenario base y no como una predicción precisa."`
+
+### Validación con origen móvil
+
+Para no depender de una sola ventana de 12 meses, el modelo se reestimó `r n_orig` veces, con orígenes entre `r fecha_es(f_or_ini)` y `r fecha_es(f_or_fin)`, y en cada una se pronosticó hasta 12 meses adelante. Los errores se agruparon por horizonte y se compararon con los del pronóstico ingenuo, con la prueba de Diebold-Mariano (H0: ambos pronósticos tienen igual precisión).
+
+<div class="leyenda"><p>Tabla 20. Error de pronóstico con origen móvil por horizonte (ARIMA frente a ingenuo)</p></div>
+
+```{r tabla_cv, echo=FALSE}
+tab_k(tab_cv, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Figura 11. RMSE según el horizonte de pronóstico, con validación de origen móvil.</p></div>
+
+```{r fig_cv}
+p <- ggplot(df_cv, aes(h, RMSE, color = modelo, group = modelo,
+                       text = paste0(modelo, ", horizonte ", h, ": ", fmt(RMSE, 2), " p. p."))) +
+  geom_line(linewidth = 0.9) + geom_point(size = 2) +
+  scale_color_manual(values = c(ARIMA = acento, Ingenuo = "#5B8FB9")) +
+  scale_x_continuous(breaks = hs) +
+  labs(x = "Horizonte (meses)", y = "RMSE (p. p.)") + tema_gg
+
+plt(p, tooltip = "text", height = 380)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El ARIMA obtiene un RMSE menor que el ingenuo en `r n_mej_cv` de los `r nrow(tab_cv)` horizontes evaluados; la razón de RMSE varía entre `r fmt(min(tab_cv$"Razón de RMSE"), 2)` y `r fmt(max(tab_cv$"Razón de RMSE"), 2)` (valores menores que 1 favorecen al ARIMA). A un mes, el RMSE es de `r fmt(tab_cv$"RMSE ARIMA"[1], 2)` p. p. frente a `r fmt(tab_cv$"RMSE ingenuo"[1], 2)` p. p., y la prueba de Diebold-Mariano da un p-valor `r tab_cv$"Diebold-Mariano (p)"[1]`: `r if (suppressWarnings(as.numeric(gsub(",", ".", gsub("< ", "", tab_cv$"Diebold-Mariano (p)"[1])))) < 0.05 & !is.na(suppressWarnings(as.numeric(gsub(",", ".", gsub("< ", "", tab_cv$"Diebold-Mariano (p)"[1])))))) "la diferencia de precisión es estadísticamente significativa." else "no hay diferencia estadísticamente significativa de precisión entre ambos pronósticos."` Además, el error crece con el horizonte, lo que confirma que la incertidumbre se acumula y que el pronóstico es más confiable a corto plazo. `r if (mejora_ho & n_mej_cv >= nrow(tab_cv) / 2) "En conjunto, los dos esquemas respaldan la hipótesis H3: el modelo aporta información frente al referente ingenuo." else "En conjunto, los dos esquemas muestran que la ventaja del ARIMA sobre el ingenuo es pequeña o inexistente, un resultado habitual en tasas de desempleo muy persistentes; por eso el pronóstico debe leerse como un escenario base."`
+
+## Pronóstico a `r h` meses
+
+<div class="leyenda"><p>Figura 12. Pronóstico de la tasa de desempleo juvenil (línea morada) con intervalos de confianza del 80 % y 95 %. La línea punteada marca el último dato observado.</p></div>
+
+```{r fig_pron2}
+hist_df <- datos %>% filter(fecha >= f_fin %m-% months(71)) %>% select(fecha, valor = desempleo)
+p <- ggplot() +
+  geom_ribbon(data = tab_fc_num, aes(fecha, ymin = lo95, ymax = hi95), fill = azul_cla, alpha = 0.9) +
+  geom_ribbon(data = tab_fc_num, aes(fecha, ymin = lo80, ymax = hi80), fill = azul_mid2, alpha = 0.9) +
+  geom_vline(xintercept = as.numeric(f_fin), linetype = "dotted", color = "gray50") +
+  geom_line(data = hist_df, aes(fecha, valor), color = azul_osc, linewidth = 0.8) +
+  geom_point(data = hist_df, aes(fecha, valor, text = paste0(format(fecha, "%m/%Y"), ": ", fmt(valor, 1), " %")),
+             color = azul_osc, size = 0.8) +
+  geom_line(data = tab_fc_num, aes(fecha, pron), color = acento, linewidth = 1) +
+  geom_point(data = tab_fc_num,
+             aes(fecha, pron, text = paste0(format(fecha, "%m/%Y"), ": ", fmt(pron, 1), " % (IC 95 %: ",
+                                            fmt(lo95, 1), " a ", fmt(hi95, 1), ")")),
+             color = acento, size = 1.6) +
+  labs(x = NULL, y = "Tasa de desempleo (%)") + tema_gg
+plt(p, tooltip = "text", height = 440)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 21. Pronóstico puntual e intervalos de confianza (%)</p></div>
+
+```{r tabla_pron2, echo=FALSE}
+tab_k(tab_fc2, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El pronóstico parte de `r fmt(pron_ini, 1)` % en `r fecha_es(fechas_fc[1])` y llega a `r fmt(pron_fin, 1)` % en `r fecha_es(fechas_fc[h])`, moviéndose entre `r fmt(pron_min, 1)` % y `r fmt(pron_max, 1)` % durante el horizonte (el último dato observado es de `r fmt(v_ult, 1)` %). Al ser un modelo con `r if (d_f == 1) "una diferencia" else "media constante"` y componentes de corto plazo, el pronóstico puntual tiende a **estabilizarse** en un nivel cercano al último dato, mientras que el **intervalo de confianza al 95 % se ensancha**: pasa de `r fmt(ancho95_ini, 1)` p. p. de amplitud en el primer mes a `r fmt(ancho95_fin, 1)` p. p. en el último (de `r fmt(lo95_fin, 1)` % a `r fmt(hi95_fin, 1)` %).
+
+<div class="leyenda"><p>Tabla 22. Indicadores resumen del pronóstico</p></div>
+
+```{r tabla_res_fc, echo=FALSE}
+tab_k(tab_res_fc, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+### Incertidumbre del pronóstico
+
+<div class="leyenda"><p>Figura 13. Amplitud de los intervalos de confianza según el horizonte, frente al crecimiento proporcional a √h de un paseo aleatorio.</p></div>
+
+```{r fig_amp}
+p <- ggplot(df_amp, aes(h, amplitud, color = serie, group = serie, linetype = serie,
+                        text = paste0(serie, ", mes ", h, ": ", fmt(amplitud, 2), " p. p."))) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.5) +
+  scale_color_manual(values = setNames(c(azul_med, acento, "gray50"), c("IC 80 %", "IC 95 %", "Referencia √h (paseo aleatorio)"))) +
+  scale_linetype_manual(values = setNames(c("solid", "solid", "dashed"), c("IC 80 %", "IC 95 %", "Referencia √h (paseo aleatorio)"))) +
+  scale_x_continuous(breaks = 1:h) +
+  labs(x = "Horizonte (meses)", y = "Amplitud del intervalo (p. p.)") + tema_gg
+plt(p, tooltip = "text", height = 380)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La amplitud del intervalo de 95 % se multiplica por `r fmt(razon_ancho, 1)` entre el primer y el último mes; en un paseo aleatorio puro el factor sería √`r h` = `r fmt(sqrt(h), 1)`, por lo que `r if (razon_ancho > 0.9 * sqrt(h)) "la incertidumbre crece casi al ritmo de un paseo aleatorio, coherente con una serie integrada de orden uno." else "los términos de corto plazo del modelo moderan algo el crecimiento de la incertidumbre respecto del paseo aleatorio."` En términos prácticos, a `r h` meses el intervalo de 95 % abarca `r fmt(ancho95_fin, 1)` p. p., una amplitud considerable frente al nivel de la tasa, lo que muestra que el pronóstico de largo plazo es poco informativo y que su valor está en el escenario central y en la dirección general.
+
+A partir de la media y del error estándar de cada horizonte (obtenido del intervalo de 95 %), y bajo el supuesto de errores normales, se calcularon probabilidades de que la tasa supere ciertos umbrales.
+
+<div class="leyenda"><p>Tabla 23. Probabilidad de que la tasa de desempleo juvenil supere ciertos umbrales, según el horizonte</p></div>
+
+```{r tabla_prob, echo=FALSE}
+tab_k(tab_prob, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La probabilidad de que, a `r h` meses, la tasa quede por encima del último dato observado (`r fmt(v_ult, 1)` %) es de `r fmt(100 * p_sup_ult, 0)` %, `r if (abs(p_sup_ult - 0.5) < 0.1) "es decir, el modelo no favorece una dirección clara frente al nivel actual." else if (p_sup_ult > 0.5) "es decir, el modelo asigna más peso a un nivel mayor al actual." else "es decir, el modelo asigna más peso a un nivel menor al actual."` Estas probabilidades dependen de la normalidad de los residuales, que se contrasta en el diagnóstico, y deben leerse como aproximadas.
+
+### Comparación con modelos alternativos
+
+Para evaluar qué tan sensible es el pronóstico a la elección del modelo, se contrastó la trayectoria del modelo seleccionado con la de `auto.arima`, un suavizamiento exponencial (ETS), el ingenuo con deriva y el mismo ARIMA con la variable de intervención de 2020 (sección *Sensibilidad al choque de 2020*).
+
+<div class="leyenda"><p>Figura 14. Pronósticos puntuales de los modelos alternativos para los próximos 12 meses.</p></div>
+
+```{r fig_alt}
+cols_alt <- setNames(c(acento, azul_osc, azul_med, "#5B8FB9", "#7C3AED", "#059669")[seq_along(unique(alt$modelo))], unique(alt$modelo))
+
+p <- ggplot(alt, aes(fecha, valor, color = modelo, group = modelo,
+                     text = paste0(modelo, " (", format(fecha, "%m/%Y"), "): ", fmt(valor, 2), " %"))) +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.4) +
+  scale_color_manual(values = cols_alt) +
+  labs(x = NULL, y = "Tasa de desempleo (%)") + tema_gg
+
+plt(p, tooltip = "text", height = 400)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 24. Pronósticos puntuales de los modelos alternativos (%)</p></div>
+
+```{r tabla_alt, echo=FALSE}
+tab_k(tab_alt, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+Las trayectorias de los modelos alternativos se mueven en un rango estrecho: en el último mes van de `r fmt(alt_min_fin, 2)` % a `r fmt(alt_max_fin, 2)` % (diferencia de `r fmt(rng_alt_fin, 2)` p. p., y de `r fmt(rng_alt_max, 2)` p. p. como máximo en el horizonte), frente a una amplitud del intervalo de 95 % del modelo seleccionado de `r fmt(ancho95_fin, 1)` p. p. `r n_alt_en_ic` de los `r length(col_alt)` modelos terminan dentro del intervalo de 80 % del modelo seleccionado. `r if (rng_alt_fin < 0.5) "La conclusión sobre el nivel esperado es robusta a la elección del modelo: la incertidumbre del pronóstico proviene sobre todo de la variabilidad propia de la serie y no de la especificación." else "Las diferencias entre modelos son apreciables, por lo que conviene presentar el pronóstico como un rango de escenarios y no como una cifra única."`
+
+# Bibliografía
+
+Box, G. E. P., & Jenkins, G. M. (1970). *Time series analysis: Forecasting and control*. Holden-Day.
+
+U.S. Bureau of Labor Statistics. (2026a). *Unemployment Rate - 16-24 Yrs. [LNS14024887]* [Conjunto de datos]. Federal Reserve Bank of St. Louis, FRED. Recuperado el [completar: fecha de descarga] de https://fred.stlouisfed.org/series/LNS14024887
+
+U.S. Bureau of Labor Statistics. (2026b). *Unemployment Rate [UNRATE]* [Conjunto de datos]. Federal Reserve Bank of St. Louis, FRED. Recuperado el [completar: fecha de consulta] de https://fred.stlouisfed.org/series/UNRATE
+
+U.S. Bureau of Labor Statistics. (2026c). *Impacto del cierre del gobierno federal de 2025 en la Encuesta de Población Actual (CPS)*. https://www.bls.gov/cps/methods/2025-federal-government-shutdown-impact-cps.htm
+
+```{js, echo=FALSE}
+document.addEventListener('DOMContentLoaded', function () {
+  var cont = document.querySelector('.main-container');
+  if (!cont) return;
+
+  var heads = Array.prototype.slice.call(cont.querySelectorAll('h1, h2, h3')).filter(function (h) {
+    return !h.classList.contains('title') && !h.closest('#header') && !h.closest('#indice');
+  });
+  if (!heads.length) return;
+
+  var viejo = document.getElementById('indice');
+  if (viejo) viejo.parentNode.removeChild(viejo);
+
+  var nav = document.createElement('nav');
+  nav.id = 'indice';
+  nav.className = 'cerrado';   
+  nav.innerHTML =
+    '<button type="button" id="indice-titulo" aria-expanded="false">' +
+      '<span>Contenido</span><span class="flecha">▼</span></button>' +
+    '<div class="indice-barra"></div>' +
+    '<ul id="indice-lista"></ul>';
+
+  document.body.appendChild(nav);   
+
+  var lista = nav.querySelector('#indice-lista');
+  var contadores = [0, 0, 0];
+  var enlaces = [];
+
+  heads.forEach(function (h) {
+    var nivel = parseInt(h.tagName.charAt(1), 10);
+    contadores[nivel - 1]++;
+    for (var k = nivel; k < 3; k++) contadores[k] = 0;
+    var numero = contadores.slice(0, nivel).join('.');
+
+
+    var copia = h.cloneNode(true);
+    var n = copia.querySelector('.header-section-number');
+    if (n) n.parentNode.removeChild(n);
+    var texto = copia.textContent.replace(/\s+/g, ' ').trim();
+
+    var li = document.createElement('li');
+    li.className = 'nivel-' + nivel;
+    var a = document.createElement('a');
+    a.href = '#';
+    a.innerHTML = '<span class="num"></span><span class="txt"></span>';
+    a.querySelector('.num').textContent = numero;
+    a.querySelector('.txt').textContent = texto;
+    a.addEventListener('click', function (e) {
+      e.preventDefault();
+      h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      if (window.innerWidth < 1500) fijar(true);   
+    });
+    li.appendChild(a);
+    lista.appendChild(li);
+    h.style.scrollMarginTop = '24px';
+    enlaces.push({ h: h, a: a });
+  });.0
+  var boton = nav.querySelector('#indice-titulo');
+  function fijar(cerrado, sinAviso) {
+    nav.classList.toggle('cerrado', cerrado);
+    boton.setAttribute('aria-expanded', cerrado ? 'false' : 'true');
+    if (!sinAviso) requestAnimationFrame(function () { window.dispatchEvent(new Event('resize')); });  // 
+  }
+  boton.addEventListener('click', function () {
+    fijar(!nav.classList.contains('cerrado'));
+  });
+  var activo = null;
+  function marcar() {
+    var actual = enlaces[0];
+    for (var i = 0; i < enlaces.length; i++) {
+      if (enlaces[i].h.getBoundingClientRect().top <= 140) actual = enlaces[i];
+      else break;
+    }
+    if (actual === activo) return;
+    if (activo) activo.a.classList.remove('activo');
+    actual.a.classList.add('activo');
+    activo = actual;
+    if (!nav.classList.contains('cerrado') && lista.scrollHeight > lista.clientHeight) {
+      var t = actual.a.parentNode.offsetTop;
+      if (t < lista.scrollTop || t > lista.scrollTop + lista.clientHeight - 60) {
+        lista.scrollTop = t - 20;
+      }
+    }
+  }
+  window.addEventListener('scroll', marcar, { passive: true });
+  marcar();
+  window.addEventListener('load', function () {
+    var barra = document.getElementById('progreso');
+    if (!barra) { barra = document.createElement('div'); barra.id = 'progreso'; document.body.appendChild(barra); }
+    var subir = document.getElementById('arriba');
+    if (!subir) {
+      subir = document.createElement('button');
+      subir.id = 'arriba'; subir.type = 'button'; subir.setAttribute('aria-label', 'Subir');
+      subir.textContent = '↑';
+      subir.addEventListener('click', function () { window.scrollTo({ top: 0, behavior: 'smooth' }); });
+      document.body.appendChild(subir);
+    }
+    window.addEventListener('scroll', function () {
+      var total = document.documentElement.scrollHeight - window.innerHeight;
+      barra.style.width = (total > 0 ? (window.scrollY / total) * 100 : 0) + '%';
+    }, { passive: true });
+  });
+});
+document.addEventListener('DOMContentLoaded', function () {
+  if (document.getElementById('global-code-toggle')) return;
+  var visible = false;
+  var btn = document.createElement('button');
+  btn.id = 'global-code-toggle';
+  btn.type = 'button';
+  btn.textContent = 'Mostrar código';
+  btn.addEventListener('click', function () {
+    var a = document.getElementById(visible ? 'rmd-hide-all-code' : 'rmd-show-all-code');
+    if (a) a.click();
+    visible = !visible;
+    btn.textContent = visible ? 'Ocultar código' : 'Mostrar código';
+  });
+  document.body.appendChild(btn);
+});
+```
