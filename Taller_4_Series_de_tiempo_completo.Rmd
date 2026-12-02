@@ -2116,9 +2116,510 @@ tab_k(tab_alt, digits = 2)
 
 Las trayectorias de los modelos alternativos se mueven en un rango estrecho: en el último mes van de `r fmt(alt_min_fin, 2)` % a `r fmt(alt_max_fin, 2)` % (diferencia de `r fmt(rng_alt_fin, 2)` p. p., y de `r fmt(rng_alt_max, 2)` p. p. como máximo en el horizonte), frente a una amplitud del intervalo de 95 % del modelo seleccionado de `r fmt(ancho95_fin, 1)` p. p. `r n_alt_en_ic` de los `r length(col_alt)` modelos terminan dentro del intervalo de 80 % del modelo seleccionado. `r if (rng_alt_fin < 0.5) "La conclusión sobre el nivel esperado es robusta a la elección del modelo: la incertidumbre del pronóstico proviene sobre todo de la variabilidad propia de la serie y no de la especificación." else "Las diferencias entre modelos son apreciables, por lo que conviene presentar el pronóstico como un rango de escenarios y no como una cifra única."`
 
+# Diagnóstico del modelo
+
+```{r calculos_diagnostico, echo=FALSE}
+# =====================================================================
+# CÁLCULOS ADICIONALES DE LA SECCIÓN "DIAGNÓSTICO DEL MODELO"
+# (se apoyan en los objetos creados en los chunks "calculos" y "calculos_modelo")
+# =====================================================================
+
+## ---- A. Autocorrelación de los residuales ---------------------------------
+lb_rez <- tibble(rezago = (fitdf + 1):36) %>%
+  mutate(p = map_dbl(rezago, ~ Box.test(res, lag = .x, type = "Ljung-Box", fitdf = fitdf)$p.value),
+         decision = ifelse(p > 0.05, "No se rechaza H0", "Se rechaza H0"))
+n_lb_rez  <- nrow(lb_rez)
+n_lb_rech <- sum(lb_rez$p < 0.05)
+p_lb_min  <- min(lb_rez$p); rez_lb_min <- lb_rez$rezago[which.min(lb_rez$p)]
+
+acf_res   <- acf_df(res, "ACF");    pacf_res <- acf_df(res, "PACF");  acf_res2 <- acf_df(res^2, "ACF")
+sig_res   <- acf_res$rezago[abs(acf_res$valor) > banda_r]
+sig_pres  <- pacf_res$rezago[abs(pacf_res$valor) > banda_r]
+sig_res2  <- acf_res2$rezago[abs(acf_res2$valor) > banda_r]
+esp_fp    <- 0.05 * nrow(acf_res)          # falsos positivos esperados al 5 %
+txt_sig   <- function(sg) if (length(sg) == 0) "ningún rezago" else
+  paste0(length(sg), " ", pl(length(sg), "rezago", "rezagos"), " (", unir(as.character(sg)), ")")
+
+## ---- B. Heterocedasticidad condicional -------------------------------------
+arch_lm <- function(e, q = 12) {
+  e2 <- e^2; X <- embed(e2, q + 1)
+  m  <- lm(X[, 1] ~ X[, -1])
+  st <- nrow(X) * summary(m)$r.squared
+  list(statistic = st, p.value = pchisq(st, df = q, lower.tail = FALSE))
+}
+arch_lm12 <- arch_lm(res, 12)
+
+sd_res_per <- tibble(fecha = datos$fecha, res = res, Periodo = datos$periodo) %>%
+  group_by(Periodo) %>%
+  summarise(Meses = as.integer(n()), `Media del residual` = mean(res),
+            `Desv. estándar del residual` = sd(res), `Mayor residual absoluto` = max(abs(res)),
+            .groups = "drop")
+sd_res_max <- max(sd_res_per$`Desv. estándar del residual`)
+sd_res_min <- min(sd_res_per$`Desv. estándar del residual`)
+per_sd_max <- sd_res_per$Periodo[which.max(sd_res_per$`Desv. estándar del residual`)]
+per_sd_min <- sd_res_per$Periodo[which.min(sd_res_per$`Desv. estándar del residual`)]
+
+## ---- C. Normalidad y valores atípicos --------------------------------------
+asim   <- mean((res - mean(res))^3) / mean((res - mean(res))^2)^1.5
+ventana_cov <- datos$fecha >= as.Date("2020-03-01") & datos$fecha <= as.Date("2020-09-01")
+res_sin <- res[!ventana_cov]
+sw_sin  <- shapiro.test(res_sin); jb_sin <- jarque.bera.test(res_sin)
+curt_sin <- mean((res_sin - mean(res_sin))^4) / mean((res_sin - mean(res_sin))^2)^2
+asim_sin <- mean((res_sin - mean(res_sin))^3) / mean((res_sin - mean(res_sin))^2)^1.5
+ok_norm_sin <- sw_sin$p.value > 0.05 & jb_sin$p.value > 0.05
+
+res_cov <- as.numeric(residuals(mod_cov))
+sw_cov  <- shapiro.test(res_cov); jb_cov <- jarque.bera.test(res_cov)
+
+tab_norm <- tibble(
+  `Residuales` = c("Modelo seleccionado (todos los meses)",
+                   "Modelo seleccionado (sin marzo a septiembre de 2020)",
+                   "Modelo con intervención COVID-19"),
+  Observaciones = as.integer(c(length(res), length(res_sin), length(res_cov))),
+  `Asimetría` = c(asim, asim_sin, mean((res_cov - mean(res_cov))^3) / mean((res_cov - mean(res_cov))^2)^1.5),
+  Curtosis = c(curt, curt_sin, mean((res_cov - mean(res_cov))^4) / mean((res_cov - mean(res_cov))^2)^2),
+  `Shapiro-Wilk (p)` = fp(c(sw$p.value, sw_sin$p.value, sw_cov$p.value)),
+  `Jarque-Bera (p)`  = fp(c(jb$p.value, jb_sin$p.value, jb_cov$p.value)))
+
+tab_out <- tibble(fecha = datos$fecha, res = res, z = z_res) %>%
+  arrange(desc(abs(z))) %>% slice(1:6) %>%
+  transmute(Mes = fecha_es(fecha), `Residual (p. p.)` = res, `Residual estandarizado` = z,
+            `Fuera de ±3 desv. estándar` = ifelse(abs(z) > 3, "Sí", "No"))
+f_res_max <- datos$fecha[which.max(abs(res))]; v_res_max <- res[which.max(abs(res))]
+z_res_max <- z_res[which.max(abs(res))]
+txt_out3  <- if (n_out3 == 0) "ningún mes" else paste0(n_out3, " ", pl(n_out3, "mes", "meses"), " (", unir(fecha_es(f_out3)), ")")
+
+## ---- D. Raíces del modelo ---------------------------------------------------
+tab_raices <- if (nrow(raices) > 0) {
+  tibble(Componente = raices$Tipo, `Parte real` = raices$Re, `Parte imaginaria` = raices$Im,
+         `Módulo (raíz inversa)` = raices$Modulo,
+         `Dentro del círculo unitario` = ifelse(raices$Modulo < 1, "Sí", "No"))
+} else tibble(Componente = "(el modelo no tiene términos AR ni MA)")
+max_mod_ar <- if (any(raices$Tipo == "AR")) max(raices$Modulo[raices$Tipo == "AR"]) else NA_real_
+max_mod_ma <- if (any(raices$Tipo == "MA")) max(raices$Modulo[raices$Tipo == "MA"]) else NA_real_
+ma_cerca   <- !is.na(max_mod_ma) && max_mod_ma > 0.95
+
+## ---- E. Sensibilidad al choque de 2020 --------------------------------------
+dif_sens_max <- max(abs(dif_sens))
+cambio_coef  <- if (length(nms) > 0) max(abs(tab_sens$`Con intervención` - tab_sens$`Serie completa`), na.rm = TRUE) else 0
+lb_pre       <- lb_p(mod_pre)
+df_sens <- bind_rows(
+  tibble(fecha = datos$fecha[datos$fecha >= f_fin %m-% months(35)],
+         valor = datos$desempleo[datos$fecha >= f_fin %m-% months(35)], serie = "Observado"),
+  tibble(fecha = fechas_fc, valor = tab_fc_num$pron, serie = paste0(nom_final, " (serie completa)")),
+  tibble(fecha = fechas_fc, valor = pron_cov, serie = paste0(nom_final, " con intervención COVID-19")))
+
+## ---- F. Síntesis del diagnóstico -------------------------------------------
+cumple <- function(x) ifelse(x, "Se cumple", "No se cumple")
+tab_sintesis <- tibble(
+  Supuesto = c("Ausencia de autocorrelación", "Media cero", "Varianza constante",
+               "Normalidad", "Estacionariedad (parte AR)", "Invertibilidad (parte MA)",
+               "Sin estacionalidad residual"),
+  Evidencia = c(paste0("Ljung-Box p ", fmt_p(lb12$p.value), " (12) y p ", fmt_p(lb24$p.value), " (24)"),
+                paste0("t de Student p ", fmt_p(tt$p.value)),
+                paste0("Ljung-Box sobre residuales² p ", fmt_p(arch$p.value), "; ARCH-LM p ", fmt_p(arch_lm12$p.value)),
+                paste0("Shapiro-Wilk p ", fmt_p(sw$p.value), "; Jarque-Bera p ", fmt_p(jb$p.value)),
+                if (is.na(max_mod_ar)) "Sin términos AR" else paste0("Mayor módulo de las raíces inversas AR: ", fmt(max_mod_ar, 3)),
+                if (is.na(max_mod_ma)) "Sin términos MA" else paste0("Mayor módulo de las raíces inversas MA: ", fmt(max_mod_ma, 3)),
+                paste0("ACF de los residuales en los rezagos 12 y 24: ", fmt(ac12, 3), " y ", fmt(ac24, 3))),
+  Resultado = c(cumple(ok_aut), cumple(ok_med), cumple(ok_arch & arch_lm12$p.value > 0.05),
+                cumple(ok_norm), cumple(is.na(max_mod_ar) || max_mod_ar < 1),
+                cumple(is.na(max_mod_ma) || max_mod_ma < 1), cumple(est_res)),
+  `Consecuencia para el pronóstico` = c(
+    if (ok_aut) "El modelo capturó la dependencia temporal; no queda estructura por modelar" else "Queda estructura sin modelar; conviene revisar los órdenes p y q",
+    if (ok_med) "El pronóstico no tiene un sesgo sistemático" else "El pronóstico tiene un sesgo sistemático",
+    if (ok_arch & arch_lm12$p.value > 0.05) "No hay rachas de volatilidad; los errores solo son mayores en el episodio de 2020" else "Los intervalos pueden ser muy angostos en periodos de turbulencia y muy amplios en periodos de calma",
+    if (ok_norm) "Los intervalos y probabilidades basados en la normal son confiables" else "Los intervalos y las probabilidades de umbral son aproximados",
+    "Las predicciones son estables",
+    if (ma_cerca) "El modelo es invertible, aunque una raíz MA está cerca del círculo unitario" else "Los errores pasados se pueden recuperar de la serie; el modelo es identificable",
+    if (est_res) "El ajuste estacional del BLS es suficiente" else "Queda un patrón estacional por modelar"))
+n_cumple <- sum(tab_sintesis$Resultado == "Se cumple")
+```
+
+```{r tarjetas_diagnostico, results='asis', echo=FALSE}
+cat("\n")
+tarjetas(c(fp(lb12$p.value), fp(tt$p.value), fp(arch$p.value), fp(sw$p.value),
+           if (is.na(max_mod)) "—" else fmt(max_mod, 3)),
+         c("Ljung-Box, p-valor (rezago 12)", "Media cero, p-valor (t de Student)",
+           "Efecto ARCH, p-valor (rezago 12)", "Normalidad, p-valor (Shapiro-Wilk)",
+           "Mayor módulo de las raíces inversas"))
+cat("\n")
+```
+
+Un modelo ARIMA solo es adecuado si sus residuales se comportan como **ruido blanco**: sin autocorrelación, con media cero y varianza constante y, para que los intervalos de pronóstico sean exactos, con distribución normal (Box et al., 2015). Esta etapa del procedimiento de Box y Jenkins verifica esos supuestos sobre el modelo **`r nom_final`** con las pruebas definidas en la Tabla 7, complementadas con la inspección gráfica de los residuales, el análisis de las raíces del modelo y una prueba de sensibilidad al choque de 2020. Si el diagnóstico hubiera mostrado estructura sin modelar, el procedimiento obligaría a volver a la etapa de identificación.
+
+::: {.resumen}
+**Resumen del diagnóstico**
+
+- **Autocorrelación.** `r if (ok_aut) paste0("Los residuales no tienen autocorrelación: la prueba de Ljung-Box no rechaza la hipótesis nula con 12 rezagos (p ", fmt_p(lb12$p.value), ") ni con 24 (p ", fmt_p(lb24$p.value), ").") else paste0("La prueba de Ljung-Box rechaza la ausencia de autocorrelación en al menos uno de los rezagos evaluados (p ", fmt_p(lb12$p.value), " con 12 y p ", fmt_p(lb24$p.value), " con 24).")`
+- **Media y varianza.** `r paste0(if (ok_med) "La media de los residuales no es distinta de cero" else "La media de los residuales es distinta de cero", " (p ", fmt_p(tt$p.value), ") y ", if (ok_arch) "no hay evidencia de heterocedasticidad condicional" else "hay evidencia de heterocedasticidad condicional", " (p ", fmt_p(arch$p.value), ").")`
+- **Normalidad.** `r if (ok_norm) "Los residuales son compatibles con una distribución normal." else paste0("Los residuales no son normales (Shapiro-Wilk p ", fmt_p(sw$p.value), "), con una curtosis de ", fmt(curt, 1), " explicada por ", txt_out3, ".")`
+- **Estabilidad.** `r if (estable) paste0("Todas las raíces inversas están dentro del círculo unitario (módulo máximo de ", fmt(max_mod, 3), "): el modelo es estacionario e invertible.") else "Al menos una raíz inversa está sobre o fuera del círculo unitario, lo que compromete la estabilidad del modelo."`
+- **Sensibilidad.** `r paste0("Controlar el choque de 2020 con una variable de intervención cambia el pronóstico en ", fmt(dif_sens_max, 2), " p. p. como máximo.")`
+:::
+
+## Pruebas formales sobre los residuales
+
+<div class="leyenda"><p>Tabla 25. Pruebas de diagnóstico sobre los residuales del modelo `r nom_final`</p></div>
+
+```{r tabla_diag, echo=FALSE}
+tab_diag2 <- bind_rows(
+  tab_diag,
+  tibble(Prueba = "ARCH-LM de Engle (rezago 12)",
+         `Hipótesis nula` = "Varianza condicional constante",
+         Estadístico = arch_lm12$statistic, `p-valor` = fp(arch_lm12$p.value),
+         `Decisión (5 %)` = dec(arch_lm12$p.value)))
+tab_k(tab_diag2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La Tabla 25 reúne las pruebas formales. En la prueba de Ljung-Box los grados de libertad se corrigen por los `r fitdf` parámetros ARMA estimados (`fitdf` = `r fitdf`), porque los residuales de un modelo ajustado tienden a parecer menos autocorrelacionados que un ruido blanco verdadero (Ljung y Box, 1978). Su lectura es la siguiente:
+
+- **Autocorrelación.** `r if (ok_aut) paste0("Con 12 rezagos el p-valor es ", fp(lb12$p.value), " y con 24 es ", fp(lb24$p.value), ", ambos por encima de 0,05, de modo que no se rechaza la hipótesis de que los residuales son independientes. El modelo capturó la dependencia temporal de la serie y no deja información aprovechable en los errores pasados, lo que confirma la hipótesis H2.") else paste0("Con 12 rezagos el p-valor es ", fp(lb12$p.value), " y con 24 es ", fp(lb24$p.value), "; al menos uno es menor que 0,05, por lo que los residuales conservan autocorrelación y el modelo no capturó toda la dependencia temporal, lo que no respalda la hipótesis H2.")`
+- **Media cero.** `r paste0("La media de los residuales es de ", fmt(mean(res), 4), " p. p. y la prueba t da un p-valor de ", fp(tt$p.value), ": ", if (ok_med) "no hay evidencia de que el modelo sobrestime o subestime la tasa de manera sistemática." else "el modelo tiene un sesgo sistemático que debería corregirse, por ejemplo, con una constante o una deriva.")`
+- **Varianza constante.** `r paste0("La prueba de Ljung-Box sobre los residuales al cuadrado (equivalente a la de McLeod y Li, 1983) da un p-valor de ", fp(arch$p.value), " y la prueba ARCH-LM de Engle (1982), un p-valor de ", fp(arch_lm12$p.value), ". ", if (ok_arch & arch_lm12$p.value > 0.05) "Ninguna rechaza la hipótesis de varianza condicional constante, de modo que no hace falta un modelo de volatilidad (ARCH o GARCH)." else if (ok_arch | arch_lm12$p.value > 0.05) "Las dos pruebas no coinciden, por lo que la evidencia de heterocedasticidad condicional es débil y se revisa con los gráficos de esta sección." else "Ambas rechazan la hipótesis de varianza condicional constante: hay periodos de mayor volatilidad que se agrupan en el tiempo, un rasgo que el ARIMA no modela.")`
+- **Normalidad.** `r paste0("Shapiro-Wilk (p ", fmt_p(sw$p.value), ") y Jarque-Bera (p ", fmt_p(jb$p.value), ") ", if (ok_norm) "no rechazan la normalidad de los residuales." else "rechazan la normalidad de los residuales. Como se muestra más adelante, el rechazo se debe a unos pocos meses extremos y no a una forma general distinta de la normal.")`
+
+Estas conclusiones no dependen del número de rezagos elegido. Al repetir la prueba de Ljung-Box para todos los rezagos entre `r fitdf + 1` y 36, `r if (n_lb_rech == 0) paste0("ninguno de los ", n_lb_rez, " p-valores es menor que 0,05 (el mínimo es ", fp(p_lb_min), ", en el rezago ", rez_lb_min, ").") else paste0(n_lb_rech, " de los ", n_lb_rez, " p-valores son menores que 0,05 (el mínimo es ", fp(p_lb_min), ", en el rezago ", rez_lb_min, "), por lo que la evidencia de autocorrelación depende del rezago considerado.")`
+
+<div class="leyenda"><p>Figura 15. p-valores de la prueba de Ljung-Box para los rezagos `r fitdf + 1` a 36. La línea punteada marca el nivel de significancia de 0,05.</p></div>
+
+```{r fig_lb}
+p <- ggplot(lb_rez, aes(rezago, p)) +
+  geom_hline(yintercept = 0.05, linetype = "dashed", color = acento) +
+  geom_segment(aes(xend = rezago, y = 0, yend = p), color = azul_cla, linewidth = 1.6) +
+  geom_point(aes(color = decision, text = paste0("Rezago ", rezago, ": p = ", fmt(p, 3))), size = 2.4) +
+  scale_color_manual(values = c("No se rechaza H0" = azul_med, "Se rechaza H0" = "#C0392B")) +
+  scale_y_continuous(limits = c(0, 1)) +
+  labs(x = "Rezago (meses)", y = "p-valor de Ljung-Box") + tema_gg
+plt(p, tooltip = "text", height = 380)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+## Análisis gráfico de los residuales
+
+### Residuales en el tiempo
+
+<div class="leyenda"><p>Figura 16. Residuales del modelo `r nom_final` a lo largo del tiempo. Las bandas punteadas marcan ±1,96 y ±3 desviaciones estándar.</p></div>
+
+```{r fig_res_tiempo}
+s_res <- sd(res)
+df_res2 <- df_res %>% mutate(z = z_res, atipico = ifelse(abs(z) > 3, "Fuera de ±3 desv. est.", "Dentro de ±3 desv. est."))
+p <- ggplot(df_res2, aes(fecha, res)) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  geom_hline(yintercept = c(-1.96, 1.96) * s_res, linetype = "dotted", color = azul_med) +
+  geom_hline(yintercept = c(-3, 3) * s_res, linetype = "dashed", color = acento) +
+  geom_line(color = azul_med, linewidth = 0.5) +
+  geom_point(aes(color = atipico, text = paste0(format(fecha, "%m/%Y"), ": ", fmt(res, 2),
+                                                " p. p. (", fmt(z, 1), " desv. est.)")), size = 1.2) +
+  scale_color_manual(values = c("Dentro de ±3 desv. est." = azul_osc, "Fuera de ±3 desv. est." = "#C0392B")) +
+  labs(x = NULL, y = "Residual (p. p.)") + tema_gg
+plt(p, tooltip = "text", height = 420)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La Figura 16 muestra que los residuales oscilan alrededor de cero sin una tendencia visible, lo que es coherente con la prueba de media cero. Sin embargo, su variabilidad no es homogénea: el residual más grande corresponde a `r fecha_es(f_res_max)`, con `r fmt(v_res_max, 2)` p. p. (`r fmt(abs(z_res_max), 1)` desviaciones estándar), cuando el cierre de la economía por la pandemia produjo un salto que ningún modelo basado en el pasado de la serie podía anticipar. En total, `r txt_out3` `r pl(n_out3, "queda", "quedan")` fuera de ±3 desviaciones estándar, cuando en una distribución normal con `r length(res)` observaciones se esperaría menos de uno.
+
+<div class="leyenda"><p>Tabla 26. Variabilidad de los residuales por periodo</p></div>
+
+```{r tabla_res_per, echo=FALSE}
+tab_k(sd_res_per, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La Tabla 26 compara los residuales en los cinco periodos de la serie. La desviación estándar va de `r fmt(sd_res_min, 2)` p. p. en el periodo «`r sub("^[0-9]\\. ", "", per_sd_min)`» a `r fmt(sd_res_max, 2)` p. p. en el periodo «`r sub("^[0-9]\\. ", "", per_sd_max)`». `r if (ok_arch) "Aun así, las pruebas formales no detectan heterocedasticidad condicional: la mayor variabilidad se concentra en un episodio aislado y no en rachas recurrentes de volatilidad, que es lo que miden las pruebas ARCH. Por eso no se justifica un modelo de volatilidad, pero sí conviene tener presente que los errores del modelo son mayores en periodos de crisis." else "Esto, junto con las pruebas formales, indica que la varianza de los errores cambia en el tiempo, de modo que los intervalos de confianza pueden ser demasiado angostos en periodos de turbulencia."`
+
+### Autocorrelación de los residuales
+
+<div class="leyenda"><p>Figura 17. ACF y PACF de los residuales y ACF de los residuales al cuadrado. Las líneas punteadas marcan ±1,96/√n.</p></div>
+
+```{r fig_acf_res}
+df_acf_r2 <- df_acf_r %>%
+  mutate(grafico = factor(grafico, levels = c("ACF de los residuales", "PACF de los residuales",
+                                              "ACF de los residuales al cuadrado")),
+         estacional = ifelse(rezago %in% c(12, 24, 36), "Rezago estacional", "Otro rezago"))
+p <- ggplot(df_acf_r2, aes(rezago, valor)) +
+  geom_hline(yintercept = 0, color = "gray50") +
+  geom_hline(yintercept = c(-banda_r, banda_r), linetype = "dashed", color = azul_osc) +
+  geom_col(aes(fill = estacional, text = paste0("Rezago ", rezago, ": ", fmt(valor, 3))), width = 0.5) +
+  scale_fill_manual(values = c("Otro rezago" = azul_med, "Rezago estacional" = acento), guide = "none") +
+  facet_wrap(~grafico, ncol = 1) +
+  labs(x = "Rezago (meses)", y = "Correlación") + tema_gg +
+  theme(strip.background = element_rect(fill = "#B8AAE7", color = NA),
+        plot.margin = margin(t = 10, r = 20, b = 15, l = 25))
+plt(p, tooltip = "text", height = 640)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+En la ACF de los residuales, `r if (length(sig_res) == 0) "ningún rezago de los 36 sale" else paste(txt_sig(sig_res), pl(length(sig_res), "sale", "salen"))` de las bandas de confianza, y en la PACF, `r if (length(sig_pres) == 0) "ninguno" else txt_sig(sig_pres)`. Con 36 rezagos y un nivel de 5 % se esperan alrededor de `r fmt(esp_fp, 0)` rezagos fuera de las bandas por puro azar, de modo que `r if (length(sig_res) <= ceiling(esp_fp)) "el resultado es compatible con un ruido blanco." else "hay algo más de autocorrelación de la que se esperaría por azar, aunque la prueba de Ljung-Box, que evalúa los rezagos en conjunto, es la referencia formal."` En los rezagos estacionales (barras moradas) la autocorrelación es de `r fmt(ac12, 3)` en el rezago 12 y de `r fmt(ac24, 3)` en el rezago 24, `r if (est_res) "ambas dentro de las bandas: el ajuste estacional del BLS es suficiente y no hace falta un componente estacional en el modelo." else "y al menos una sale de las bandas, lo que sugiere un patrón estacional residual que el ajuste del BLS no eliminó."` En los residuales al cuadrado, `r if (length(sig_res2) == 0) "ningún rezago sale" else paste(txt_sig(sig_res2), pl(length(sig_res2), "sale", "salen"))` de las bandas, `r if (length(sig_res2) <= ceiling(esp_fp)) "lo que confirma que no hay rachas de volatilidad que se repitan en el tiempo." else "lo que refleja que los meses de mayor volatilidad tienden a agruparse, en particular alrededor de 2020."`
+
+### Normalidad de los residuales
+
+<div class="leyenda"><p>Figura 18. Histograma de los residuales con la densidad normal de igual media y desviación estándar (línea morada).</p></div>
+
+```{r fig_hist_res}
+p <- ggplot(df_res, aes(res)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 40, fill = azul_med, color = "white") +
+  geom_line(data = df_dens, aes(x, y), color = acento, linewidth = 1) +
+  labs(x = "Residual (p. p.)", y = "Densidad") + tema_gg
+plt(p, height = 380)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Figura 19. Gráfico cuantil-cuantil de los residuales frente a la distribución normal. La línea morada pasa por los cuartiles.</p></div>
+
+```{r fig_qq}
+p <- ggplot(qq, aes(teorico, muestral)) +
+  geom_abline(intercept = qq_int, slope = qq_pend, color = acento, linewidth = 0.9) +
+  geom_point(aes(text = paste0("Teórico: ", fmt(teorico, 2), "<br>Residual: ", fmt(muestral, 2))),
+             color = azul_osc, size = 1.4) +
+  labs(x = "Cuantiles teóricos (normal estándar)", y = "Cuantiles de los residuales (p. p.)") + tema_gg
+plt(p, tooltip = "text", height = 420)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El histograma (Figura 18) muestra que casi todos los residuales se concentran alrededor de cero, en un rango de pocas décimas de punto porcentual, pero la distribución tiene una cola derecha muy larga: la asimetría es de `r fmt(asim, 2)` y la curtosis de `r fmt(curt, 1)`, frente a 0 y 3 de una distribución normal. Ambos valores están dominados por el residual de `r fecha_es(f_res_max)`, que por sí solo se ubica a `r fmt(abs(z_res_max), 1)` desviaciones estándar de la media; por la misma razón, la curva normal ajustada con esa desviación estándar resulta más ancha y más baja que el histograma. En el gráfico cuantil-cuantil (Figura 19), la mayoría de los puntos sigue la línea de referencia y solo los extremos se separan de ella. Es decir, los residuales se comportan como normales en el centro de la distribución y el rechazo de la normalidad proviene de unos pocos meses atípicos.
+
+<div class="leyenda"><p>Tabla 27. Normalidad de los residuales con y sin el choque de 2020</p></div>
+
+```{r tabla_norm, echo=FALSE}
+tab_k(tab_norm, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+Para comprobarlo, la Tabla 27 repite las pruebas excluyendo los residuales de marzo a septiembre de 2020 y con el modelo que incluye la variable de intervención. Sin esos siete meses, la curtosis baja de `r fmt(curt, 1)` a `r fmt(curt_sin, 1)` y los p-valores de Shapiro-Wilk y Jarque-Bera pasan a `r fp(sw_sin$p.value)` y `r fp(jb_sin$p.value)`. `r if (ok_norm_sin) "Ambas pruebas dejan de rechazar la normalidad, lo que confirma que la falta de normalidad se debe al choque de la pandemia." else "Aun así, las pruebas siguen rechazando la normalidad: además del choque de 2020, la serie tiene otros saltos mensuales grandes, propios de una encuesta con una muestra relativamente pequeña para el grupo de 16 a 24 años, que generan colas más pesadas que las de una normal."` La tabla de los residuales más grandes (Tabla 28) muestra dónde se concentran.
+
+<div class="leyenda"><p>Tabla 28. Meses con los residuales más grandes en valor absoluto</p></div>
+
+```{r tabla_out, echo=FALSE}
+tab_k(tab_out, digits = 2)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La falta de normalidad no invalida el modelo: los coeficientes estimados por máxima verosimilitud siguen siendo consistentes y el pronóstico puntual no depende de ese supuesto. Lo que sí afecta es la **exactitud de los intervalos de confianza** y de las probabilidades de la Tabla 23, que se calculan con la distribución normal. Con colas pesadas, los intervalos pueden ser algo angostos frente a eventos extremos y algo amplios en meses normales, por lo que deben leerse como aproximados (Hyndman y Athanasopoulos, 2021). La validación fuera de muestra ofrece una comprobación empírica: en los últimos `r h_ho` meses, el `r fmt(100 * cob95, 0)` % de los valores observados quedó dentro del intervalo de 95 % y el `r fmt(100 * cob80, 0)` % dentro del de 80 %, `r if (cob80 >= 0.8 & cob95 >= 0.95) "de modo que, en el periodo reciente, los intervalos no resultaron demasiado angostos; si algo, fueron conservadores, porque la varianza estimada incluye el choque de 2020." else "por debajo de las coberturas nominales, lo que confirma que los intervalos pueden ser algo angostos."`
+
+## Estacionariedad e invertibilidad del modelo
+
+Un ARIMA es **estacionario** si las raíces de su polinomio autorregresivo están fuera del círculo unitario, y es **invertible** si lo están las de su polinomio de media móvil. De forma equivalente, las **raíces inversas** (1/raíz) deben quedar dentro del círculo de radio 1. La estacionariedad garantiza que los efectos de un choque se disipan con el tiempo, y la invertibilidad permite expresar los errores en función de los datos observados, de modo que el modelo esté bien identificado.
+
+<div class="leyenda"><p>Figura 20. Raíces inversas de los polinomios AR y MA del modelo `r nom_final` frente al círculo unitario.</p></div>
+
+```{r fig_raices}
+if (nrow(raices) > 0) {
+  p <- ggplot() +
+    geom_hline(yintercept = 0, color = azul_cla) + geom_vline(xintercept = 0, color = azul_cla) +
+    geom_path(data = circ, aes(x, y), color = azul_osc, linewidth = 0.8) +
+    geom_point(data = raices, aes(Re, Im, color = Tipo,
+                                  text = paste0(Tipo, ": ", fmt(Re, 3), " + ", fmt(Im, 3), "i<br>Módulo: ", fmt(Modulo, 3))),
+               size = 3.5) +
+    scale_color_manual(values = c(AR = azul_med, MA = acento)) +
+    coord_equal(xlim = c(-1.1, 1.1), ylim = c(-1.1, 1.1)) +
+    labs(x = "Parte real", y = "Parte imaginaria") + tema_gg
+  plt(p, tooltip = "text", height = 480)
+}
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 29. Raíces inversas del modelo `r nom_final`</p></div>
+
+```{r tabla_raices, echo=FALSE}
+tab_k(tab_raices, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+`r if (nrow(raices) == 0) "El modelo seleccionado no tiene términos AR ni MA, por lo que no hay raíces que evaluar." else paste0("Todas las raíces inversas ", if (estable) "están dentro del círculo unitario" else "no están dentro del círculo unitario", " (el mayor módulo es ", fmt(max_mod, 3), "). ", if (!is.na(max_mod_ar)) paste0("La raíz AR tiene un módulo de ", fmt(max_mod_ar, 3), ", por lo que la parte autorregresiva del modelo diferenciado es estacionaria. ") else "", if (!is.na(max_mod_ma)) paste0("La mayor raíz MA tiene un módulo de ", fmt(max_mod_ma, 3), if (ma_cerca) ", cercano a 1: el modelo es invertible, pero esa raíz puede estar compensando parcialmente a otra raíz AR o a la diferencia, una señal de posible sobrediferenciación o de redundancia de parámetros que conviene tener presente, aunque las pruebas de raíz unitaria respaldan d = 1." else ", lejos del límite, así que el modelo es invertible sin ambigüedad.") else "")` `r if (estable) "El modelo cumple, por tanto, las condiciones de estabilidad que exige la metodología de Box y Jenkins." else ""`
+
+## Sensibilidad al choque de 2020
+
+Como se planteó en la metodología, el pico de abril de 2020 es un valor atípico de naturaleza excepcional que puede distorsionar la estimación. Para medir cuánto depende el resultado de ese episodio, se reestimó el mismo `r nom_final` de dos maneras: con una variable de intervención (`covid` = 1 entre marzo y septiembre de 2020) y solo con el periodo 2010-2019.
+
+<div class="leyenda"><p>Tabla 30. Coeficientes del modelo `r nom_final` según la muestra y la especificación</p></div>
+
+```{r tabla_sens, echo=FALSE}
+tab_sens2 <- tab_sens %>% mutate(`Parámetro` = etq_par(`Parámetro`))
+tab_sens2$`Parámetro`[tab_sens$`Parámetro` == "covid"] <- "Intervención COVID-19"
+tab_k(tab_sens2, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La variable de intervención tiene un coeficiente de `r fmt(b_covid, 2)` p. p. (p-valor `r fp(p_covid)`), `r if (p_covid < 0.05) "estadísticamente significativo: el modelo reconoce el choque de 2020 como un episodio distinto de la dinámica ordinaria de la serie." else "no significativo al 5 %: una vez diferenciada la serie, el choque queda absorbido en pocos meses y el modelo no necesita un término adicional para representarlo."` Los coeficientes ARMA sí cambian: la mayor diferencia entre los de la serie completa y los del modelo con intervención es de `r fmt(cambio_coef, 3)`, y con la muestra 2010-2019 los coeficientes se acercan a cero, lo que indica que, en tiempos normales, la dinámica de corto plazo de la serie es débil y se parece a la de un paseo aleatorio; buena parte de la estructura AR y MA estimada con la serie completa refleja la caída y el rebote de 2020. El modelo con intervención `r if (lb_cov > 0.05) "también" else "no"` supera la prueba de Ljung-Box (p `r fmt_p(lb_cov)`). Con la muestra 2010-2019, el p-valor de Ljung-Box es `r fp(lb_pre)`, `r if (lb_pre > 0.05) "de modo que la especificación también es adecuada antes de la pandemia." else "lo que indica que la especificación no es igual de adecuada para el periodo previo a la pandemia."`
+
+<div class="leyenda"><p>Figura 21. Pronóstico del modelo `r nom_final` con la serie completa y con la variable de intervención COVID-19.</p></div>
+
+```{r fig_sens}
+p <- ggplot(df_sens, aes(fecha, valor, color = serie, group = serie,
+                         text = paste0(serie, " (", format(fecha, "%m/%Y"), "): ", fmt(valor, 2), " %"))) +
+  geom_vline(xintercept = as.numeric(f_fin), linetype = "dotted", color = "gray50") +
+  geom_line(linewidth = 0.9) + geom_point(size = 1.4) +
+  scale_color_manual(values = setNames(c(azul_osc, acento, azul_med), unique(df_sens$serie))) +
+  labs(x = NULL, y = "Tasa de desempleo (%)") + tema_gg
+plt(p, tooltip = "text", height = 400)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+<div class="leyenda"><p>Tabla 31. Pronóstico con la serie completa y con la variable de intervención (%)</p></div>
+
+```{r tabla_rob, echo=FALSE}
+tab_k(tab_rob, digits = 3)
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+La diferencia entre los dos pronósticos es como máximo de `r fmt(dif_sens_max, 2)` p. p. durante los `r h` meses, `r if (dif_sens_max < 0.25) "un valor muy pequeño frente a la amplitud de los intervalos de confianza" else "un valor que, aunque visible, queda dentro de la amplitud de los intervalos de confianza"` (`r fmt(ancho95_fin, 1)` p. p. al final del horizonte). Aunque los coeficientes cambian, el pronóstico casi no lo hace porque el modelo está diferenciado: se ancla en el último dato observado y los términos AR y MA solo corrigen los primeros meses, con efectos que se disipan rápidamente. En consecuencia, **el pronóstico no depende de forma apreciable del episodio de 2020**, aunque ese episodio sí explica buena parte de la falta de normalidad de los residuales.
+
+## Síntesis del diagnóstico
+
+<div class="leyenda"><p>Tabla 32. Síntesis del cumplimiento de los supuestos del modelo `r nom_final`</p></div>
+
+```{r tabla_sintesis, echo=FALSE}
+kable(tab_sintesis, align = "cccc")
+```
+
+<div class="fuente"><p>Fuente: elaboración propia a partir de FRED.</p></div>
+
+El modelo cumple `r n_cumple` de los `r nrow(tab_sintesis)` supuestos evaluados. `r if (ok_aut & ok_med & estable) paste0("Los supuestos centrales para pronosticar se cumplen: los residuales no tienen autocorrelación, su media es cero y el modelo es estacionario e invertible, de modo que el ", nom_final, " capturó la estructura temporal de la serie y **es adecuado para pronosticar**.") else "Al menos uno de los supuestos centrales (ausencia de autocorrelación, media cero o estabilidad) no se cumple, por lo que el pronóstico debe tomarse con cautela y convendría volver a la etapa de identificación."` `r if (!ok_norm) paste0("El supuesto que no se cumple es la normalidad, ", if (ok_norm_sin) "y solo por los meses atípicos del choque de 2020 (sin ellos, las pruebas no la rechazan)" else "por los meses atípicos del choque de 2020 y por los saltos propios de una serie mensual ruidosa", "; esto no sesga el pronóstico puntual, pero hace que los intervalos de confianza y las probabilidades de umbral deban leerse como aproximados.") else ""` Con este diagnóstico, el modelo queda validado y el pronóstico de la sección anterior puede usarse para responder la pregunta de investigación.
+
+# Conclusiones
+
+```{css, echo=FALSE}
+.respuesta {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--encabezado);
+  border-radius: 0 16px 16px 0;
+  box-shadow: var(--shadow);
+  padding: 20px 30px 14px;
+  margin: 1.8rem 0 2rem;
+}
+.respuesta p:first-child { color: var(--encabezado); font-size: 1.35rem !important; margin-bottom: 0.6em; }
+.respuesta strong { color: var(--turquesa); }
+```
+
+```{r calculos_conclusiones, echo=FALSE}
+h1_ok <- nivel_no_est & dif_est
+h2_ok <- ok_aut
+h3_ok <- mejora_ho & n_mej_cv >= nrow(tab_cv) / 2
+h3_par <- mejora_ho | n_mej_cv >= nrow(tab_cv) / 2
+dif_max_fc <- max(abs(tab_fc_num$pron - v_ult))
+amp95 <- tab_fc_num$hi95 - tab_fc_num$lo95
+h4_ok <- dif_max_fc < 1 & all(diff(amp95) > 0)
+estado <- function(ok, parcial = FALSE) ifelse(ok, "Se confirma", ifelse(parcial, "Se confirma parcialmente", "No se confirma"))
+
+tab_hip <- tibble(
+  `Hipótesis` = c("H1. La serie en niveles no es estacionaria y se vuelve estacionaria con d = 1",
+                  "H2. Un ARIMA parsimonioso deja residuales sin autocorrelación",
+                  "H3. El ARIMA supera al pronóstico ingenuo",
+                  "H4. El pronóstico se mantiene cerca del último dato y los intervalos se ensanchan"),
+  Evidencia = c(paste0(n_raiz_niv, " de 3 pruebas indican raíz unitaria en niveles y ", n_est_dif, " de 3, estacionariedad en la diferencia"),
+                paste0(nom_final, " con ", length(coef(modelo_final)), " parámetros; Ljung-Box p ", fmt_p(lb12$p.value), " (12) y p ", fmt_p(lb24$p.value), " (24)"),
+                paste0("RMSE de ", fmt(m_ar["RMSE"], 2), " frente a ", fmt(m_nv["RMSE"], 2), " p. p. en los últimos ", h_ho, " meses; mejor en ", n_mej_cv, " de ", nrow(tab_cv), " horizontes con origen móvil"),
+                paste0("Diferencia máxima con el último dato de ", fmt(dif_max_fc, 2), " p. p.; el IC 95 % pasa de ", fmt(ancho95_ini, 1), " a ", fmt(ancho95_fin, 1), " p. p.")),
+  Resultado = c(estado(h1_ok, nivel_no_est), estado(h2_ok), estado(h3_ok, h3_par), estado(h4_ok, dif_max_fc < 1)))
+```
+
+```{r tarjetas_conclusiones, results='asis', echo=FALSE}
+cat("\n")
+tarjetas(c(nom_final, paste0(fmt(pron_fin, 1), " %"),
+           paste0(fmt(lo95_fin, 1), " – ", fmt(hi95_fin, 1), " %"),
+           paste0(fmt(m_ar["RMSE"], 2), " p. p."), fp(lb12$p.value)),
+         c("Modelo seleccionado", paste0("Pronóstico para ", fecha_es(fechas_fc[h])),
+           "Intervalo de confianza al 95 %", paste0("RMSE en la validación (ingenuo: ", fmt(m_nv["RMSE"], 2), ")"),
+           "Ljung-Box, p-valor (residuales)"))
+cat("\n")
+```
+
+El presente estudio tuvo como objetivo modelar y pronosticar la tasa de desempleo de los jóvenes de 16 a 24 años en Estados Unidos a partir de su comportamiento mensual entre `r fecha_es(f_ini)` y `r fecha_es(f_fin)` (`r n` observaciones), con un modelo ARIMA construido según la metodología de Box y Jenkins y con datos del Bureau of Labor Statistics distribuidos por FRED.
+
+**Sobre la serie.** La tasa de desempleo juvenil es una serie muy persistente y con regímenes muy distintos: bajó de `r fmt(v_ini, 1)` % en enero de 2010 a un promedio de `r fmt(prom_2019, 1)` % en 2019, se disparó a `r fmt(fila_max$desempleo, 1)` % en `r fecha_es(fila_max$fecha)` con la pandemia, tocó un mínimo de `r fmt(fila_min$desempleo, 1)` % en `r fecha_es(fila_min$fecha)` y desde entonces ha vuelto a subir hasta `r fmt(v_ult, 1)` % en `r fecha_es(f_fin)`. En niveles, `r n_raiz_niv` de las 3 pruebas de raíz unitaria (ADF, Phillips-Perron y KPSS) indican que la serie no es estacionaria, y en primera diferencia `r n_est_dif` de 3 indican que sí lo es. `r if (n_raiz_pre == 2 & n_est_pre_dif == 2) "Con el periodo 2010-2019 las dos pruebas aplicadas coinciden en lo mismo, de modo que la decisión de diferenciar una vez no depende del choque de 2020." else "Con el periodo 2010-2019 el resultado es menos claro, lo que muestra la influencia del choque de 2020 sobre las pruebas."` Esto implica que la tasa no tiene un nivel «normal» al que regrese de forma automática: los choques tienen efectos duraderos sobre ella.
+
+**Sobre el modelo.** De `r n_cand` modelos candidatos se seleccionó el **`r nom_final`**, el de menor AICc entre los que dejan residuales sin autocorrelación. El modelo es parsimonioso (`r length(coef(modelo_final))` `r pl(length(coef(modelo_final)), "parámetro", "parámetros")`), es estacionario e invertible y sus residuales se comportan como ruido blanco en lo que importa para pronosticar: no tienen autocorrelación (Ljung-Box p `r fmt_p(lb12$p.value)`), su media es cero y `r if (ok_arch) "no presentan heterocedasticidad condicional" else "presentan cierta heterocedasticidad condicional"`. El único supuesto que no se cumple es la normalidad, por unos pocos meses atípicos asociados en su mayoría al choque de 2020. El pronóstico, además, es robusto a ese episodio: incluir una variable de intervención lo cambia en `r fmt(dif_sens_max, 2)` p. p. como máximo.
+
+**Sobre la capacidad predictiva.** En la validación con los últimos `r h_ho` meses, el ARIMA `r if (mejora_ho) "superó" else "no superó"` al pronóstico ingenuo, con un RMSE de `r fmt(m_ar["RMSE"], 2)` p. p. frente a `r fmt(m_nv["RMSE"], 2)` p. p.; en la validación con origen móvil, que repite el ejercicio con `r n_orig` orígenes y es más exigente, fue mejor que el ingenuo en `r n_mej_cv` de `r nrow(tab_cv)` horizontes. `r if (h3_ok) "El modelo aporta, por tanto, información útil frente a un referente sencillo, sobre todo en el corto plazo, aunque la ventaja se reduce a medida que crece el horizonte." else if (mejora_ho) paste0("La evidencia es, por tanto, mixta: la ventaja de la última ventana no se sostiene cuando se evalúan muchos orígenes, y a un mes el ingenuo es incluso más preciso (prueba de Diebold-Mariano, p-valor de ", tab_cv[["Diebold-Mariano (p)"]][1], "). Esto es coherente con la prueba de sensibilidad, que muestra que en tiempos normales la serie se comporta casi como un paseo aleatorio: los términos AR y MA, estimados en buena parte por la dinámica de 2020, no mejoran de forma sistemática al último valor observado. En una tasa de desempleo tan persistente, el pronóstico ingenuo es un referente difícil de superar, y el valor del modelo está más en describir la dinámica de la serie y cuantificar la incertidumbre que en mejorar la cifra puntual.") else "La ventaja frente al referente ingenuo es pequeña o inexistente, un resultado habitual en tasas de desempleo muy persistentes, de modo que el valor del modelo está más en cuantificar la incertidumbre que en mejorar la cifra puntual."`
+
+<div class="leyenda"><p>Tabla 33. Contraste de las hipótesis del estudio</p></div>
+
+```{r tabla_hip, echo=FALSE}
+kable(tab_hip, align = "ccc")
+```
+
+<div class="fuente"><p>Fuente: elaboración propia.</p></div>
+
+::: respuesta
+¿Cómo evolucionará la tasa de desempleo de los jóvenes de 16 a 24 años en Estados Unidos durante los próximos 12 meses?
+
+`r paste0("**Según el modelo, la tasa se mantendrá estable, alrededor de ", fmt(pron_fin, 1), " %.** El pronóstico se mueve entre ", fmt(pron_min, 1), " % y ", fmt(pron_max, 1), " % entre ", fecha_es(fechas_fc[1]), " y ", fecha_es(fechas_fc[h]), ", y termina ", fmt(abs(dif_ult), 2), " p. p. ", if (dif_ult >= 0) "por encima" else "por debajo", " del último dato observado (", fmt(v_ult, 1), " %). Es decir, el escenario central es que el desempleo juvenil se mantenga en un nivel similar al actual, todavía por encima del promedio de 2019 (", fmt(prom_2019, 1), " %) y lejos de los mínimos de 2023.")`
+
+`r paste0("La incertidumbre, sin embargo, es amplia: con un 95 % de confianza, la tasa de ", fecha_es(fechas_fc[h]), " estará entre ", fmt(lo95_fin, 1), " % y ", fmt(hi95_fin, 1), " %, y la probabilidad de que termine por encima del nivel actual es de ", fmt(100 * p_sup_ult, 0), " %. Por eso, el modelo responde la pregunta con un **escenario de estabilidad**, pero no permite descartar ni un deterioro ni una mejora de varios puntos porcentuales en un año.")`
+:::
+
+No obstante, deben reconocerse algunas limitaciones:
+
+-   **Modelo univariado.** El pronóstico extiende la dinámica pasada de la serie y no incorpora variables como el crecimiento económico, las tasas de interés o la demanda de trabajo en los sectores que emplean a los jóvenes. Por eso no puede anticipar puntos de giro, como el inicio de una recesión, que son justamente los momentos en que el desempleo juvenil cambia más.
+-   **Normalidad de los residuales.** Por el choque de 2020, los residuales tienen colas más pesadas que una normal, de modo que los intervalos de confianza y las probabilidades de umbral, que suponen normalidad, son aproximados y pueden subestimar el riesgo de movimientos extremos.
+-   **Choque de 2020.** Aunque la prueba de sensibilidad muestra que el pronóstico no depende de ese episodio, un evento de esa magnitud afecta la estimación de la varianza y, con ella, la amplitud de los intervalos.
+-   **Calidad del dato.** La serie proviene de una encuesta de hogares con una muestra relativamente pequeña para este grupo de edad, lo que genera ruido mensual; además, el BLS revisa los valores ajustados estacionalmente, de modo que los resultados corresponden a la descarga utilizada, y el mes de octubre de 2025 fue imputado por interpolación.
+-   **Ventaja predictiva.** `r if (n_mej_cv < nrow(tab_cv) / 2) "En la validación con origen móvil el ARIMA no superó de forma sistemática al pronóstico ingenuo, por lo que su ventaja en la última ventana de 12 meses debe tomarse con cautela." else "La validación fuera de muestra se basa en un periodo reciente y relativamente estable; el desempeño podría ser distinto en un periodo de recesión."`
+-   **Horizonte.** El error de pronóstico crece con el horizonte, y a `r h` meses el intervalo de 95 % abarca `r fmt(ancho95_fin, 1)` p. p.; el pronóstico es más informativo en los primeros meses que al final del periodo.
+
+**Recomendaciones.** Con base en los hallazgos, se proponen las siguientes:
+
+1.  **Actualizar el pronóstico cada mes:** como el modelo se ancla en el último dato observado, conviene reestimarlo con cada nueva publicación del BLS y usar principalmente los primeros meses del horizonte, donde el error es menor.
+2.  **Usar el pronóstico como escenario base:** para la planeación de políticas de empleo y formación juvenil, el resultado debe presentarse como un rango (los intervalos de 80 % y 95 %) y no como una cifra única, y complementarse con indicadores adelantados del ciclo económico.
+3.  **Incorporar variables explicativas:** un modelo ARIMAX o un modelo de regresión con errores ARIMA que incluya, por ejemplo, la tasa de desempleo general, el crecimiento del empleo o las tasas de interés podría capturar los cambios de ciclo que un modelo univariado no anticipa.
+4.  **Modelar los valores extremos:** para obtener intervalos más realistas, se pueden evaluar intervalos por *bootstrap* de los residuales, que no suponen normalidad, o especificaciones con errores de colas pesadas.
+5.  **Comparar con otros enfoques:** ampliar la comparación a modelos de espacio de estados, combinaciones de pronósticos o modelos con cambio de régimen permitiría evaluar si la ventaja del ARIMA se mantiene en distintos escenarios.
+
+En síntesis, el modelo **`r nom_final`** describe adecuadamente la dinámica de la tasa de desempleo juvenil en Estados Unidos: supera el diagnóstico de los residuales en los supuestos centrales y su pronóstico no depende del choque de 2020, `r if (h3_ok) "y además mejora al pronóstico ingenuo." else "aunque su ventaja frente al pronóstico ingenuo no es concluyente."` Su pronóstico indica que, en ausencia de nuevos choques, la tasa se mantendrá cerca de `r fmt(pron_fin, 1)` % durante el próximo año, un nivel que duplica la tasa de desempleo general y que confirma que los jóvenes siguen siendo el grupo más expuesto del mercado laboral. El valor del modelo está tanto en ese escenario central como en la cuantificación de su incertidumbre, que muestra cuánto podría cambiar la situación laboral de los jóvenes en un año.
+
+
 # Bibliografía
 
+Akaike, H. (1974). A new look at the statistical model identification. *IEEE Transactions on Automatic Control, 19*(6), 716-723.
+
 Box, G. E. P., & Jenkins, G. M. (1970). *Time series analysis: Forecasting and control*. Holden-Day.
+
+Box, G. E. P., Jenkins, G. M., Reinsel, G. C., & Ljung, G. M. (2015). *Time series analysis: Forecasting and control* (5.ª ed.). John Wiley & Sons.
+
+Burnham, K. P., & Anderson, D. R. (2002). *Model selection and multimodel inference: A practical information-theoretic approach* (2.ª ed.). Springer.
+
+Dickey, D. A., & Fuller, W. A. (1979). Distribution of the estimators for autoregressive time series with a unit root. *Journal of the American Statistical Association, 74*(366), 427-431.
+
+Diebold, F. X., & Mariano, R. S. (1995). Comparing predictive accuracy. *Journal of Business & Economic Statistics, 13*(3), 253-263.
+
+Engle, R. F. (1982). Autoregressive conditional heteroscedasticity with estimates of the variance of United Kingdom inflation. *Econometrica, 50*(4), 987-1007.
+
+Hurvich, C. M., & Tsai, C.-L. (1989). Regression and time series model selection in small samples. *Biometrika, 76*(2), 297-307.
+
+Hyndman, R. J., & Athanasopoulos, G. (2021). *Forecasting: Principles and practice* (3.ª ed.). OTexts. https://otexts.com/fpp3/
+
+Hyndman, R. J., & Khandakar, Y. (2008). Automatic time series forecasting: The forecast package for R. *Journal of Statistical Software, 27*(3), 1-22.
+
+Jarque, C. M., & Bera, A. K. (1987). A test for normality of observations and regression residuals. *International Statistical Review, 55*(2), 163-172.
+
+Kwiatkowski, D., Phillips, P. C. B., Schmidt, P., & Shin, Y. (1992). Testing the null hypothesis of stationarity against the alternative of a unit root. *Journal of Econometrics, 54*(1-3), 159-178.
+
+Ljung, G. M., & Box, G. E. P. (1978). On a measure of lack of fit in time series models. *Biometrika, 65*(2), 297-303.
+
+McLeod, A. I., & Li, W. K. (1983). Diagnostic checking ARMA time series models using squared-residual autocorrelations. *Journal of Time Series Analysis, 4*(4), 269-273.
+
+Phillips, P. C. B., & Perron, P. (1988). Testing for a unit root in time series regression. *Biometrika, 75*(2), 335-346.
+
+Schwarz, G. (1978). Estimating the dimension of a model. *The Annals of Statistics, 6*(2), 461-464.
+
+Shapiro, S. S., & Wilk, M. B. (1965). An analysis of variance test for normality (complete samples). *Biometrika, 52*(3-4), 591-611.
 
 U.S. Bureau of Labor Statistics. (2026a). *Unemployment Rate - 16-24 Yrs. [LNS14024887]* [Conjunto de datos]. Federal Reserve Bank of St. Louis, FRED. Recuperado el [completar: fecha de descarga] de https://fred.stlouisfed.org/series/LNS14024887
 
@@ -2182,7 +2683,7 @@ document.addEventListener('DOMContentLoaded', function () {
     lista.appendChild(li);
     h.style.scrollMarginTop = '24px';
     enlaces.push({ h: h, a: a });
-  });.0
+  });
   var boton = nav.querySelector('#indice-titulo');
   function fijar(cerrado, sinAviso) {
     nav.classList.toggle('cerrado', cerrado);
